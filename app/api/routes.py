@@ -30,6 +30,7 @@ from app.services.extractor import (
 )
 from app.services.linter import run_deterministic_lint
 from app.services.rate_limiter import rate_limiter, verify_turnstile_token
+from app.services.security import extract_client_ip
 from app.services.serializer import build_audit_response
 from app.services.session_store import session_store
 
@@ -134,18 +135,22 @@ async def get_current_owner_id(
 _ALLOWED_PDF_MIME_TYPES = {"application/pdf", "application/x-pdf"}
 
 
-def _get_client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        first_ip = forwarded.split(",")[0].strip()
-        if first_ip:
-            return first_ip
-    real_ip = request.headers.get("x-real-ip", "").strip()
-    if real_ip:
-        return real_ip
-    if request.client and request.client.host:
-        return request.client.host
-    return "unknown"
+async def _enforce_max_upload_file_count(request: Request) -> None:
+    """Enforces MAX_FILES_PER_AUDIT across all multipart file fields in request."""
+    if not hasattr(request, "form"):
+        return
+    try:
+        form_data = await request.form()
+        uploaded_file_count = sum(1 for _, val in form_data.multi_items() if hasattr(val, "filename"))
+        if uploaded_file_count > config.MAX_FILES_PER_AUDIT:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Maximum {config.MAX_FILES_PER_AUDIT} files allowed per request.",
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        pass
 
 
 def _count_pdf_pages(file_bytes: bytes) -> int:
@@ -289,7 +294,7 @@ def delete_shipment(token: str, owner_id: str = Depends(get_current_owner_id)):
     if not success:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Shipment session '{token}' not found",
+            detail="Shipment session not found.",
         )
     return {"status": "success", "deleted_token": token}
 
@@ -306,13 +311,13 @@ def get_shipment(token: str, owner_id: str = Depends(get_current_owner_id)) -> A
     if not session:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Shipment session '{token}' not found.",
+            detail="Shipment session not found.",
         )
     actual_owner = session_store.get_owner(token)
     if token != "shreeji-po-9921" and actual_owner and actual_owner != owner_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Shipment session '{token}' not found.",
+            detail="Shipment session not found.",
         )
     return session
 
@@ -334,17 +339,18 @@ def reopen_shipment(
     except KeyError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Shipment session '{token}' not found.",
+            detail="Shipment session not found.",
         )
     except PermissionError:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Unauthorized to modify this shipment session.",
         )
-    except Exception as exc:
+    except Exception:
+        logger.exception("Failed to reopen shipment")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to reopen shipment: {str(exc)}",
+            detail="Unable to reopen shipment right now. Please retry shortly.",
         )
 
 
@@ -366,17 +372,18 @@ def extend_expiry(
     except KeyError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Shipment session '{token}' not found.",
+            detail="Shipment session not found.",
         )
     except PermissionError:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Unauthorized to modify this shipment session.",
         )
-    except Exception as exc:
+    except Exception:
+        logger.exception("Failed to extend link expiry")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to extend link expiry: {str(exc)}",
+            detail="Unable to extend link expiry right now. Please retry shortly.",
         )
 
 
@@ -398,17 +405,18 @@ def rotate_magic_link(
     except KeyError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Shipment session '{token}' not found",
+            detail="Shipment session not found.",
         )
     except PermissionError:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Unauthorized to modify this shipment session",
+            detail="Unauthorized to modify this shipment session.",
         )
-    except Exception as exc:
+    except Exception:
+        logger.exception("Failed to rotate magic link")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to rotate magic link: {str(exc)}",
+            detail="Unable to update supplier link right now. Please retry shortly.",
         )
 
 
@@ -428,17 +436,18 @@ def mint_supplier_link(
     except KeyError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Shipment session '{token}' not found",
+            detail="Shipment session not found.",
         )
     except PermissionError:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Unauthorized to modify this shipment session",
+            detail="Unauthorized to modify this shipment session.",
         )
-    except Exception as exc:
+    except Exception:
+        logger.exception("Failed to generate supplier link")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to generate supplier link: {str(exc)}",
+            detail="Unable to generate supplier link right now. Please retry shortly.",
         )
 
 
@@ -511,19 +520,13 @@ async def audit(
     if not isinstance(owner_id, str):
         owner_id = "sandbox_default"
 
-    if hasattr(request, "form"):
-        try:
-            form_data = await request.form()
-            uploaded_file_count = sum(1 for _, val in form_data.multi_items() if hasattr(val, "filename"))
-            if uploaded_file_count > config.MAX_FILES_PER_AUDIT:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Maximum {config.MAX_FILES_PER_AUDIT} files allowed per audit.",
-                )
-        except HTTPException:
-            raise
-        except Exception:
-            pass
+    await _enforce_max_upload_file_count(request)
+
+    if not mock and not config.is_demo_uploads_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Live PDF uploads are temporarily disabled in this demo. Sample shipments remain available.",
+        )
 
     po_bytes = await _read_upload(po_pdf, "Buyer PO PDF")
     inv_bytes = await _read_upload(inv_pdf, "Commercial Invoice PDF")
@@ -533,12 +536,7 @@ async def audit(
         logger.info("Mock mode requested: generating test packet for owner %s", owner_id)
         extracted = build_mock_packet()
     else:
-        if not config.is_demo_uploads_enabled():
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Live PDF uploads are temporarily disabled in this demo. Sample shipments remain available.",
-            )
-        client_ip = _get_client_ip(request)
+        client_ip = extract_client_ip(request)
         await verify_turnstile_token(cf_turnstile_token, client_ip)
         await rate_limiter.check_and_consume_extraction_quota(owner_id, client_ip)
         try:
@@ -548,7 +546,7 @@ async def audit(
             logger.exception("PDF extraction failed")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"PDF extraction failed: {str(exc)}",
+                detail="Unable to process uploaded PDF documents right now. Please verify the PDFs are readable and retry.",
             ) from exc
 
     # Generate dynamic shipment ID for newly uploaded packet
@@ -650,6 +648,8 @@ async def re_audit(
     mock: Optional[bool] = Form(False),
     cf_turnstile_token: Annotated[Optional[str], Form()] = None,
 ) -> AuditResponse:
+    await _enforce_max_upload_file_count(request)
+
     if not invoice_file and not packing_list_file and not mock:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -676,11 +676,21 @@ async def re_audit(
             detail="Shipment packet is already reconciled and locked.",
         )
 
+    is_named_sample = bool(
+        (invoice_file and getattr(invoice_file, "filename", "") in ("sample_revised.pdf", "dummy.pdf", "mock.pdf"))
+        or (packing_list_file and getattr(packing_list_file, "filename", "") in ("sample_revised.pdf", "dummy.pdf", "mock.pdf"))
+    )
+    if not mock and not is_named_sample and not config.is_demo_uploads_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Live PDF uploads are temporarily disabled in this demo. Sample shipments remain available.",
+        )
+
     stored_files = session_store.get_session_files(session_key)
     po_bytes = stored_files.get("po", b"")
     tolerance_pct = stored_files.get("tolerance_pct", 5.0)
 
-    # Read uploaded file bytes
+    # Read & strictly validate uploaded file bytes
     new_inv_bytes = (
         await _read_upload(invoice_file, "Invoice PDF")
         if invoice_file
@@ -716,7 +726,7 @@ async def re_audit(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Live PDF uploads are temporarily disabled in this demo. Sample shipments remain available.",
             )
-        client_ip = _get_client_ip(request)
+        client_ip = extract_client_ip(request)
         await verify_turnstile_token(cf_turnstile_token, client_ip)
         existing_owner = session_store.get_owner(session_key) or "supplier_portal"
         await rate_limiter.check_and_consume_extraction_quota(existing_owner, client_ip)
@@ -742,10 +752,10 @@ async def re_audit(
             if not packing_list_file and existing_audit.packet.packing_list:
                 updated_packet.packing_list = existing_audit.packet.packing_list
         except Exception as exc:
-            logger.exception("Re-extraction with Gemini failed for session %s: %s", session_key, exc)
+            logger.exception("Re-extraction with Gemini failed for session %s", session_key)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Unable to extract customs data from revised documents: {str(exc)}",
+                detail="Unable to extract customs data from revised documents. Please verify the PDFs are readable and retry.",
             ) from exc
 
     # Re-run deterministic audit against updated packet
@@ -795,8 +805,14 @@ async def patch_discrepancy(
     if not isinstance(owner_id, str):
         owner_id = "sandbox_default"
 
-    resolved_session = session_store.get_session(token) or session_store.get_session_by_supplier_token(token)
-    target_token = resolved_session.session_token if resolved_session else token
+    workbench_session = session_store.get_session(token)
+    supplier_session = None if workbench_session else session_store.get_session_by_supplier_token(token)
+    if supplier_session is not None:
+        _check_supplier_magic_link_active(supplier_session)
+    resolved_session = workbench_session or supplier_session
+    if not resolved_session:
+        _check_supplier_magic_link_active(None)
+    target_token = resolved_session.session_token
 
     actual_owner = session_store.get_owner(target_token)
     if req.actor_role == "BUYER_WORKBENCH":

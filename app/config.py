@@ -15,16 +15,50 @@ GOOGLE_API_KEY: str | None = os.getenv("GOOGLE_API_KEY")
 GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_FALLBACK_MODEL: str = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.8-flash")
 
-_raw_origins: str = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
-ALLOWED_ORIGINS: list[str] = (
-    ["*"]
-    if _raw_origins.strip() == "*"
-    else [o.strip() for o in _raw_origins.split(",") if o.strip()]
+_DEFAULT_DEV_ORIGINS: tuple[str, ...] = (
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
 )
+
+
+def get_environment() -> str:
+    return os.getenv("ENVIRONMENT", os.getenv("APP_ENV", "development")).strip().lower()
+
+
+def is_production() -> bool:
+    return get_environment() in ("production", "prod")
+
+
+def parse_allowed_origins(raw_origins: str | None = None) -> list[str]:
+    """
+    Parses comma-separated CORS origins strictly.
+    - Never returns wildcard '*' (disallows wildcard credentials bypass).
+    - In non-production, defaults to localhost dev origins when unset/empty.
+    - In production, empty or wildcard-only config returns [] (fail closed).
+    """
+    raw = os.getenv("ALLOWED_ORIGINS", "") if raw_origins is None else raw_origins
+    origins: list[str] = []
+    for entry in raw.split(","):
+        cleaned = entry.strip().rstrip("/")
+        if cleaned and cleaned != "*":
+            origins.append(cleaned)
+    if origins:
+        return origins
+    if raw.strip() == "*" or is_production():
+        return []
+    return list(_DEFAULT_DEV_ORIGINS)
+
+
+ALLOWED_ORIGINS: list[str] = parse_allowed_origins()
 
 MAX_FILE_BYTES: int = int(os.getenv("DEMO_MAX_FILE_BYTES", str(3 * 1024 * 1024)))  # 3 MB limit per PDF
 MAX_PDF_PAGES: int = int(os.getenv("DEMO_MAX_PDF_PAGES", "10"))
 MAX_FILES_PER_AUDIT: int = int(os.getenv("DEMO_MAX_FILES_PER_AUDIT", "3"))
+MAX_REQUEST_BODY_BYTES: int = int(
+    os.getenv("DEMO_MAX_REQUEST_BODY_BYTES", str(10 * 1024 * 1024))  # 10 MB total body limit
+)
+REQUEST_TIMEOUT_SECONDS: float = float(os.getenv("DEMO_REQUEST_TIMEOUT_SECONDS", "90"))
+TRUSTED_PROXY_COUNT: int = int(os.getenv("TRUSTED_PROXY_COUNT", "1"))
 
 LOG_LEVEL: str = os.getenv("LOG_LEVEL", "info").lower()
 SESSIONS_PERSIST_DIR: Path = _base_dir / "data" / "sessions"
@@ -77,6 +111,32 @@ def get_retention_hours() -> int:
         return max(1, int(os.getenv("DEMO_RETENTION_HOURS", "24")))
     except ValueError:
         return 24
+
+
+def get_max_request_body_bytes() -> int:
+    try:
+        return max(1024, int(os.getenv("DEMO_MAX_REQUEST_BODY_BYTES", str(MAX_REQUEST_BODY_BYTES))))
+    except ValueError:
+        return MAX_REQUEST_BODY_BYTES
+
+
+def get_request_timeout_seconds() -> float:
+    try:
+        return max(0.01, float(os.getenv("DEMO_REQUEST_TIMEOUT_SECONDS", str(REQUEST_TIMEOUT_SECONDS))))
+    except ValueError:
+        return REQUEST_TIMEOUT_SECONDS
+
+
+def get_trusted_proxy_count() -> int:
+    try:
+        return max(0, int(os.getenv("TRUSTED_PROXY_COUNT", str(TRUSTED_PROXY_COUNT))))
+    except ValueError:
+        return TRUSTED_PROXY_COUNT
+
+
+def is_cleanup_scheduled() -> bool:
+    raw = os.getenv("CLEANUP_SCHEDULED", "false").strip().lower()
+    return raw in ("true", "1", "yes", "on")
 
 
 def get_turnstile_secret_key() -> str:

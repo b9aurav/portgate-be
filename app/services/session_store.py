@@ -13,6 +13,7 @@ Encapsulates:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import secrets
@@ -779,6 +780,9 @@ class SessionStore:
                     row = res.data[0]
                     tok = row["session_token"]
                     session = AuditResponse.model_validate(row["audit_payload"])
+                    stored_hash = getattr(session, "supplier_token_hash", None) or ""
+                    if not stored_hash or not hmac.compare_digest(stored_hash, token_hash):
+                        return None
                     if _is_session_expired(getattr(session, "updated_at", None), retention_hours):
                         return None
                     self._sessions[tok] = session
@@ -788,9 +792,10 @@ class SessionStore:
             except Exception as exc:
                 logger.warning("Supabase supplier token lookup failed: %s", exc)
 
-        # 2. Check local memory cache
+        # 2. Check local memory cache with constant-time hash comparison
         for tok, session in list(self._sessions.items()):
-            if getattr(session, "supplier_token_hash", None) == token_hash:
+            stored_hash = getattr(session, "supplier_token_hash", None) or ""
+            if stored_hash and hmac.compare_digest(stored_hash, token_hash):
                 if _is_session_expired(getattr(session, "updated_at", None), retention_hours):
                     return None
                 if getattr(session, "decision_trail", None):
