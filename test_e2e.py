@@ -8,10 +8,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app.api.routes import audit, get_session, list_shipments, patch_discrepancy, re_audit
 from app.schemas.api import PatchResolutionRequest
 from fastapi import UploadFile
+from starlette.requests import Request
+
+
+def _make_dummy_request() -> Request:
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/audit",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+        }
+    )
+
 
 async def run_direct_tests():
+    dummy_request = _make_dummy_request()
+    owner_id = "sandbox_default"
+
     print("0. Testing list_shipments()...")
-    initial_shipments = list_shipments()
+    initial_shipments = list_shipments(owner_id=owner_id)
     assert len(initial_shipments) >= 1, "Expected at least 1 seeded shipment"
     print(f"   Shipments listed: {len(initial_shipments)}, first token={initial_shipments[0].session_token}")
 
@@ -22,11 +39,13 @@ async def run_direct_tests():
     pl_f = UploadFile(filename="pl.pdf", file=io.BytesIO(dummy_pdf))
 
     audit_res = await audit(
+        request=dummy_request,
         po_pdf=po_f,
         inv_pdf=inv_f,
         pl_pdf=pl_f,
         tolerance_pct=5.0,
-        mock=True
+        mock=True,
+        owner_id=owner_id,
     )
     
     # Verify AuditResponse model fields
@@ -78,7 +97,8 @@ async def run_direct_tests():
     patched_audit = await patch_discrepancy(
         token=token,
         discrepancy_id=first_item.id,
-        req=patch_req
+        req=patch_req,
+        owner_id=owner_id,
     )
     patched_item = next(it for it in patched_audit.items if it.id == first_item.id)
     assert patched_item.resolution_state == "ACCEPTED_EXCEPTION"
@@ -92,6 +112,7 @@ async def run_direct_tests():
     new_pl = UploadFile(filename="sample_revised.pdf", file=io.BytesIO(dummy_bytes))
 
     reaudit_res = await re_audit(
+        request=dummy_request,
         token=supplier_tok,
         invoice_file=new_inv,
         packing_list_file=new_pl,
@@ -119,15 +140,17 @@ async def run_direct_tests():
             resolution_reason_chip="Approved Waiver",
             resolution_note="Waiver granted for final item",
             actor_role="BUYER_WORKBENCH"
-        )
+        ),
+        owner_id=owner_id,
     )
     from fastapi import HTTPException
     guardrail_triggered = False
     try:
         await re_audit(
+            request=dummy_request,
             token=supplier_tok,
-            invoice_file=UploadFile(filename="late_attempt.pdf", file=io.BytesIO(b"%PDF")),
-            packing_list_file=UploadFile(filename="late_attempt.pdf", file=io.BytesIO(b"%PDF")),
+            invoice_file=UploadFile(filename="late_attempt.pdf", file=io.BytesIO(b"%PDF-1.4")),
+            packing_list_file=UploadFile(filename="late_attempt.pdf", file=io.BytesIO(b"%PDF-1.4")),
             mock=False
         )
     except HTTPException as exc:
@@ -140,7 +163,7 @@ async def run_direct_tests():
     from app.api.routes import delete_shipment
     from app.services.session_store import session_store
     print(f"\n5. Testing delete_shipment(token='{token}')...")
-    del_res = delete_shipment(token)
+    del_res = delete_shipment(token, owner_id=owner_id)
     assert del_res["status"] == "success"
     assert session_store.get_session(token) is None
     print(f"   Successfully deleted session '{token}'!")
