@@ -300,7 +300,7 @@ def test_cleared_shipment_lockout_guardrail(clean_packet: ShipmentPacket, dirty_
     with pytest.raises(Exception) as exc_info:
         session_store.update_session_reaudit(token=token_clean, new_audit=new_audit_attempt)
 
-    assert "already cleared and locked for customs filing" in str(exc_info.value)
+    assert "already reconciled and locked" in str(exc_info.value)
 
     # Case B: Dirty packet where all items get resolved
     dirty_audit = run_deterministic_audit(dirty_packet_v1)
@@ -323,7 +323,7 @@ def test_cleared_shipment_lockout_guardrail(clean_packet: ShipmentPacket, dirty_
     with pytest.raises(Exception) as exc_info2:
         session_store.update_session_reaudit(token=token_dirty, new_audit=re_attempt)
 
-    assert "already cleared and locked for customs filing" in str(exc_info2.value)
+    assert "already reconciled and locked" in str(exc_info2.value)
 
 
 # ---------------------------------------------------------------------------

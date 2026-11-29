@@ -56,6 +56,8 @@ def isolate_session_store(monkeypatch: pytest.MonkeyPatch) -> Generator[None, No
     session_store._sessions.clear()
     session_store._owners.clear()
     session_store._files.clear()
+    from app.services.rate_limiter import rate_limiter
+    rate_limiter.reset()
 
     yield
 
@@ -63,6 +65,7 @@ def isolate_session_store(monkeypatch: pytest.MonkeyPatch) -> Generator[None, No
     session_store._sessions.clear()
     session_store._owners.clear()
     session_store._files.clear()
+    rate_limiter.reset()
 
 
 # ---------------------------------------------------------------------------

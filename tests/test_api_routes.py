@@ -142,15 +142,20 @@ def test_get_session_by_token_zero_auth(client: TestClient, dirty_packet_v1: Shi
     # 1. Seed a session
     audit = run_deterministic_audit(dirty_packet_v1)
     stored = session_store.create_or_replace_session(audit, owner_id="sandbox_owner_zero_auth")
-    token = stored.session_token
+    session_tok = stored.session_token
+    supplier_tok = stored.supplier_token
+    assert supplier_tok and supplier_tok != session_tok
 
-    # 2. Fetch WITHOUT any X-Workspace-Id header
-    res = client.get(f"/api/links/{token}")
+    # 2. Fetch WITHOUT any X-Workspace-Id header using supplier capability token
+    res = client.get(f"/api/links/{supplier_tok}")
     assert res.status_code == 200
     data = res.json()
-    assert data["session_token"] == token
+    assert data["session_token"] == session_tok
     assert data["revision_number"] == 1
     assert data["summary"]["status"] == "ACTION_REQUIRED"
+
+    # Buyer session_token itself must NOT grant access on /api/links/{token}
+    assert client.get(f"/api/links/{session_tok}").status_code == 404
 
     # 3. Unknown token returns 404
     res_404 = client.get("/api/links/shp_nonexistent_token_12345")
@@ -250,9 +255,10 @@ def test_post_reaudit_flow_and_cleared_lockout(
         files={"po": b"%PDF dummy", "mock": True, "tolerance_pct": 5.0},
     )
     token = stored.session_token
+    supplier_tok = stored.supplier_token
 
     # 2. Re-audit with no files and mock=False returns 400
-    res_empty = client.post(f"/api/links/{token}/re-audit", data={"mock": "false"})
+    res_empty = client.post(f"/api/links/{supplier_tok}/re-audit", data={"mock": "false"})
     assert res_empty.status_code == 400
     assert "at least one revised file" in res_empty.json().get("detail", "").lower()
 
@@ -262,7 +268,7 @@ def test_post_reaudit_flow_and_cleared_lockout(
         "packing_list_file": _make_dummy_pdf("revised_pl.pdf"),
     }
     res_reaudit = client.post(
-        f"/api/links/{token}/re-audit",
+        f"/api/links/{supplier_tok}/re-audit",
         files=files,
         data={"mock": "true"},
     )
@@ -287,15 +293,15 @@ def test_post_reaudit_flow_and_cleared_lockout(
             ),
         )
 
-    # Attempt re-audit on fully cleared shipment -> 400 Bad Request
+    # Attempt re-audit on fully reconciled shipment -> 400 Bad Request
     files_late = {"invoice_file": _make_dummy_pdf("late_invoice.pdf")}
     res_locked = client.post(
-        f"/api/links/{token}/re-audit",
+        f"/api/links/{supplier_tok}/re-audit",
         files=files_late,
         data={"mock": "true"},
     )
     assert res_locked.status_code == 400
-    assert "already cleared and locked for customs filing" in res_locked.json().get("detail", "")
+    assert "already reconciled and locked" in res_locked.json().get("detail", "")
 
 
 # ---------------------------------------------------------------------------
@@ -457,10 +463,10 @@ def test_reaudit_decision_trail_upload_event(client: TestClient, dirty_packet_v1
         owner_id="sandbox_upload_test",
         files={"po": b"mock_po", "inv": b"mock_inv", "pl": b"mock_pl", "mock": True},
     )
-    token = stored.session_token
+    supplier_tok = stored.supplier_token
 
     res = client.post(
-        f"/api/links/{token}/re-audit",
+        f"/api/links/{supplier_tok}/re-audit",
         data={"mock": "true"},
     )
     assert res.status_code == 200
@@ -476,9 +482,9 @@ def test_reaudit_decision_trail_upload_event(client: TestClient, dirty_packet_v1
 def test_rotate_magic_link_and_revocation_guardrails(client: TestClient, dirty_packet_v1: ShipmentPacket):
     """
     POST /api/shipments/{token}/rotate-link:
-    - Generates new token and sets link_expires_at.
+    - Generates new supplier_token and sets link_expires_at while keeping buyer session_token stable.
     - Revoking the link sets link_revoked=True.
-    - Re-audit on revoked link returns 403 Forbidden.
+    - Re-audit on revoked link returns uniform 404.
     """
     owner = "sandbox_security_guardrails"
     audit = run_deterministic_audit(dirty_packet_v1)
@@ -487,26 +493,28 @@ def test_rotate_magic_link_and_revocation_guardrails(client: TestClient, dirty_p
         owner_id=owner,
         files={"po": b"mock_po", "inv": b"mock_inv", "pl": b"mock_pl", "mock": True},
     )
-    orig_token = stored.session_token
+    session_tok = stored.session_token
+    orig_supplier_tok = stored.supplier_token
 
-    # 1. Rotate link -> returns new session_token
+    # 1. Rotate link -> returns new supplier_token
     res_rotate = client.post(
-        f"/api/shipments/{orig_token}/rotate-link",
+        f"/api/shipments/{session_tok}/rotate-link",
         headers={"X-Workspace-Id": owner},
     )
     assert res_rotate.status_code == 200
     rotated_data = res_rotate.json()
-    new_token = rotated_data["session_token"]
-    assert new_token != orig_token
+    new_supplier_tok = rotated_data["supplier_token"]
+    assert new_supplier_tok and new_supplier_tok != orig_supplier_tok
     assert rotated_data.get("link_revoked") is False
     assert rotated_data.get("link_expires_at") is not None
 
-    # Old token no longer exists
-    assert client.get(f"/api/links/{orig_token}").status_code == 404
+    # Old supplier token no longer exists
+    assert client.get(f"/api/links/{orig_supplier_tok}").status_code == 404
+    assert client.get(f"/api/links/{new_supplier_tok}").status_code == 200
 
     # 2. Revoke link
     res_revoke = client.post(
-        f"/api/shipments/{new_token}/rotate-link?revoke=true",
+        f"/api/shipments/{session_tok}/rotate-link?revoke=true",
         headers={"X-Workspace-Id": owner},
     )
     assert res_revoke.status_code == 200
@@ -514,7 +522,7 @@ def test_rotate_magic_link_and_revocation_guardrails(client: TestClient, dirty_p
 
     # 3. Attempt re-audit on revoked link -> uniform 404
     res_reaudit = client.post(
-        f"/api/links/{new_token}/re-audit",
+        f"/api/links/{new_supplier_tok}/re-audit",
         data={"mock": "true"},
     )
     assert res_reaudit.status_code == 404
@@ -719,7 +727,11 @@ def test_reopen_preserves_resolved_discrepancies_and_allows_reaudit(
     for d in stored.discrepancies:
         client.patch(
             f"/api/links/{token}/discrepancies/{d.id}",
-            json={"resolution_state": "ACCEPTED_EXCEPTION", "resolution_reason_chip": "Commercial Waiver"},
+            json={
+                "resolution_state": "ACCEPTED_EXCEPTION",
+                "resolution_reason_chip": "Commercial Waiver",
+                "resolution_note": "Approved in test",
+            },
             headers=headers,
         )
 
@@ -801,7 +813,7 @@ def test_reaudit_with_real_upload_invokes_extraction_and_does_not_default_to_moc
         owner_id=owner,
         files={"po": b"", "mock": True},  # Notice: empty po_bytes and stored mock
     )
-    token = stored.session_token
+    supplier_tok = stored.supplier_token
 
     called_with = {}
 
@@ -826,7 +838,7 @@ def test_reaudit_with_real_upload_invokes_extraction_and_does_not_default_to_moc
 
     real_inv_bytes = b"%PDF-1.4 real random invoice bytes"
     res = client.post(
-        f"/api/links/{token}/re-audit",
+        f"/api/links/{supplier_tok}/re-audit",
         files={"invoice_file": ("my_custom_invoice.pdf", io.BytesIO(real_inv_bytes), "application/pdf")},
         data={"mock": "false"},
     )

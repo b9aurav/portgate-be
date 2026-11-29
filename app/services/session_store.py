@@ -101,15 +101,44 @@ def _append_decision_entry(trail: List[Dict[str, Any]], entry: Dict[str, Any]) -
     return entry
 
 
-def derive_audit_status(discrepancies: List[Any]) -> Tuple[int, str]:
+def _hash_token(raw_token: str) -> str:
+    """Computes SHA-256 hex digest for storing capability tokens securely."""
+    return hashlib.sha256((raw_token or "").encode()).hexdigest()
+
+
+def _is_session_expired(updated_at_str: Optional[str], retention_hours: int) -> bool:
+    """Returns True if updated_at is older than retention_hours."""
+    if not updated_at_str:
+        return False
+    try:
+        updated_dt = datetime.fromisoformat(updated_at_str.replace("Z", "+00:00"))
+        if updated_dt.tzinfo is None:
+            updated_dt = updated_dt.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc) - updated_dt > timedelta(hours=retention_hours)
+    except Exception:
+        return False
+
+
+def _sanitize_public_session(session: AuditResponse, include_supplier_token: Optional[str] = None) -> AuditResponse:
+    """Returns a deep copy with internal token hash stripped and optional ephemeral supplier_token attached."""
+    clean = session.model_copy(deep=True)
+    clean.supplier_token_hash = None
+    clean.supplier_token = include_supplier_token
+    return clean
+
+
+def derive_audit_status(
+    discrepancies: List[Any],
+    low_confidence_fields: Optional[List[str]] = None,
+) -> Tuple[int, str]:
     """
     Unified Single Source of Truth for queue and session status computation.
-    Evaluates active unresolved items and derives granular customs compliance states:
-    - VERIFIED_CLEAN: 0 discrepancies found in initial 3-way audit.
-    - CLEARED_WITH_EXCEPTIONS: All discrepancies resolved/signed off with authorized waivers.
+    Evaluates active unresolved items and extraction check fields:
+    - ACTION_REQUIRED: Critical conflicts present or extraction fields need review (fail closed).
     - AWAITING_SUPPLIER_REVISION: At least one item was rejected/flagged for supplier revision.
     - BUYER_REVIEW: No deterministic conflicts; only commercial variances or advisories need buyer triage.
-    - ACTION_REQUIRED: Critical deterministic conflicts present needing action.
+    - CLEARED_WITH_EXCEPTIONS: All discrepancies resolved/signed off with authorized waivers.
+    - VERIFIED_CLEAN: 0 discrepancies found and all required extraction fields verified.
     """
     unresolved_items = [
         d for d in discrepancies if getattr(d, "resolution_state", "UNRESOLVED") in ("UNRESOLVED", "REVISION_REQUESTED")
@@ -118,6 +147,9 @@ def derive_audit_status(discrepancies: List[Any]) -> Tuple[int, str]:
     det_count = sum(1 for d in unresolved_items if getattr(d, "category", "") == "DETERMINISTIC_CONFLICT")
     com_count = sum(1 for d in unresolved_items if getattr(d, "category", "") == "COMMERCIAL_VARIANCE")
     adv_count = sum(1 for d in unresolved_items if getattr(d, "category", "") == "COMPLIANCE_ADVISORY")
+
+    if low_confidence_fields and len(low_confidence_fields) > 0:
+        return unresolved_count, "ACTION_REQUIRED"
 
     if unresolved_count == 0:
         status_str = "CLEARED_WITH_EXCEPTIONS" if discrepancies else "VERIFIED_CLEAN"
@@ -219,6 +251,53 @@ class SessionStore:
         except Exception as exc:
             logger.warning("Failed to load sessions from %s: %s", self._persist_file, exc)
             return False
+
+    # -------------------------------------------------------------------------
+    # 0. 24-Hour Auto-Delete Retention Cleanup
+    # -------------------------------------------------------------------------
+    def purge_expired_sessions(self, retention_hours: Optional[int] = None) -> int:
+        """
+        Deletes uploaded files and extracted audit sessions older than retention_hours (default 24h).
+        Preserves canonical static sample ('shreeji-po-9921') and system rate-limit counters.
+        """
+        hours = retention_hours if retention_hours is not None else config.get_retention_hours()
+        cutoff_dt = datetime.now(timezone.utc) - timedelta(hours=hours)
+        cutoff_iso = cutoff_dt.isoformat()
+        removed = 0
+
+        # 1. Purge in-memory cache
+        expired_tokens = [
+            tok
+            for tok, s in list(self._sessions.items())
+            if tok != "shreeji-po-9921"
+            and self._owners.get(tok) != "__system_ratelimit__"
+            and _is_session_expired(getattr(s, "updated_at", None), hours)
+        ]
+        for tok in expired_tokens:
+            self._sessions.pop(tok, None)
+            self._owners.pop(tok, None)
+            self._files.pop(tok, None)
+            removed += 1
+
+        # Purge any orphaned file buffers older than retention window
+        for tok, file_dict in list(self._files.items()):
+            stored_at = file_dict.get("_stored_at") if isinstance(file_dict, dict) else None
+            if stored_at and _is_session_expired(stored_at, hours):
+                self._files.pop(tok, None)
+
+        # 2. Purge Supabase rows older than retention_hours
+        if self._supabase:
+            try:
+                self._supabase.table("shipments").delete().lt("updated_at", cutoff_iso).neq(
+                    "owner_id", "__system_ratelimit__"
+                ).neq("session_token", "shreeji-po-9921").execute()
+            except Exception as exc:
+                logger.warning("Supabase purge_expired_sessions failed: %s", exc)
+
+        if removed > 0 and not self._supabase:
+            self._save_to_disk()
+
+        return removed
 
     # -------------------------------------------------------------------------
     # 1. Lazy-Clone Demo Shipments per New Sandbox (owner_id)
@@ -366,17 +445,24 @@ class SessionStore:
                         existing_token = tok
                         break
 
-        session_token = existing_token or f"shp_{secrets.token_urlsafe(12)}"
+        session_token = existing_token or f"shp_{secrets.token_urlsafe(32)}"
+        raw_supplier_token = f"sup_{secrets.token_urlsafe(32)}"
         now_iso = datetime.now(timezone.utc).isoformat()
 
         audit.session_token = session_token
         audit.revision_number = 1
         audit.updated_at = now_iso
+        audit.supplier_token_hash = _hash_token(raw_supplier_token)
+        audit.supplier_token = None  # Never persist plaintext capability token
 
         if files:
-            self._files[session_token] = files
+            file_entry = dict(files)
+            file_entry["_stored_at"] = now_iso
+            self._files[session_token] = file_entry
         else:
-            self._files.setdefault(session_token, {})
+            self._files[session_token] = {"_stored_at": now_iso}
+
+        self.purge_expired_sessions()
 
         # Persist to Supabase
         if self._supabase:
@@ -404,7 +490,7 @@ class SessionStore:
         if not self._supabase:
             self._save_to_disk()
 
-        return audit
+        return _sanitize_public_session(audit, include_supplier_token=raw_supplier_token)
 
     def create_session(
         self,
@@ -428,6 +514,7 @@ class SessionStore:
         strictly scoped to owner_id. Sorts unresolved shipments first, then newest updated_at.
         """
         owner_id = owner_id.strip() if owner_id else "sandbox_default"
+        self.purge_expired_sessions()
         self.ensure_workspace_seeded(owner_id)
 
         rows: List[Dict[str, Any]] = []
@@ -517,7 +604,9 @@ class SessionStore:
         det_count = sum(1 for d in unresolved_items if getattr(d, "category", "") == "DETERMINISTIC_CONFLICT")
         com_count = sum(1 for d in unresolved_items if getattr(d, "category", "") == "COMMERCIAL_VARIANCE")
         adv_count = sum(1 for d in unresolved_items if getattr(d, "category", "") == "COMPLIANCE_ADVISORY")
-        unresolved_count, status_str = derive_audit_status(s.discrepancies)
+        unresolved_count, status_str = derive_audit_status(
+            s.discrepancies, getattr(s, "low_confidence_fields", None)
+        )
 
         shipment_id = packet.shipment_id if packet else (s.shipment_ref or "SHP-UNKNOWN")
         corridor = (
@@ -575,11 +664,138 @@ class SessionStore:
     # -------------------------------------------------------------------------
     def get_session(self, token: str) -> Optional[AuditResponse]:
         """
-        Fetches the current AuditResponse by session_token.
-        Public & zero-auth: does NOT filter by owner_id so external suppliers
-        opening magic links from any browser can view the session.
+        Fetches the current AuditResponse by buyer session_token.
+        Enforces 24-hour retention expiry for non-canonical sessions.
         """
-        # Query Supabase
+        retention_hours = config.get_retention_hours()
+
+        # 1. Query Supabase
+        if self._supabase:
+            try:
+                res = (
+                    self._supabase.table("shipments")
+                    .select("*")
+                    .eq("session_token", token)
+                    .limit(1)
+                    .execute()
+                )
+                if res.data and len(res.data) > 0:
+                    row = res.data[0]
+                    if row.get("owner_id") == "__system_ratelimit__":
+                        return None
+                    session = AuditResponse.model_validate(row["audit_payload"])
+                    if token != "shreeji-po-9921" and _is_session_expired(getattr(session, "updated_at", None), retention_hours):
+                        self.delete_session(token)
+                        return None
+                    self._sessions[token] = session
+                    self._owners[token] = row["owner_id"]
+                    session.decision_trail = _deduplicate_decision_trail(getattr(session, "decision_trail", []) or [])
+                    return _sanitize_public_session(session)
+            except Exception as exc:
+                logger.warning("Supabase get_session failed for token %s: %s", token, exc)
+
+        # 2. Check local memory
+        if token in self._sessions:
+            if self._owners.get(token) == "__system_ratelimit__":
+                return None
+            session = self._sessions[token]
+            if token != "shreeji-po-9921" and _is_session_expired(getattr(session, "updated_at", None), retention_hours):
+                self.delete_session(token)
+                return None
+            if getattr(session, "decision_trail", None):
+                session.decision_trail = _deduplicate_decision_trail(session.decision_trail)
+            return _sanitize_public_session(session)
+
+        # 3. Check local disk cache fallback
+        self._load_from_disk()
+        if token in self._sessions:
+            session = self._sessions[token]
+            if token != "shreeji-po-9921" and _is_session_expired(getattr(session, "updated_at", None), retention_hours):
+                self.delete_session(token)
+                return None
+            if getattr(session, "decision_trail", None):
+                session.decision_trail = _deduplicate_decision_trail(session.decision_trail)
+            return _sanitize_public_session(session)
+
+        # 4. Canonical alias fallback: if token is shreeji-po-9921, build in-memory without write side effects
+        if token == "shreeji-po-9921":
+            return self._build_canonical_sample_in_memory()
+
+        return None
+
+    def _build_canonical_sample_in_memory(self) -> Optional[AuditResponse]:
+        """Builds the canonical synthetic sample packet purely in memory (no DB write side effects)."""
+        try:
+            from app.services.extractor import build_mock_packet, extracted_to_shipment_packet
+            from app.services.linter import run_deterministic_audit
+            packet = extracted_to_shipment_packet(build_mock_packet())
+            seed_audit = run_deterministic_audit(packet=packet, session_token="shreeji-po-9921", revision_number=1)
+            seed_audit.updated_at = datetime.now(timezone.utc).isoformat()
+            self._sessions["shreeji-po-9921"] = seed_audit
+            self._owners["shreeji-po-9921"] = "sandbox_default"
+            if getattr(seed_audit, "decision_trail", None):
+                seed_audit.decision_trail = _deduplicate_decision_trail(seed_audit.decision_trail)
+            return _sanitize_public_session(seed_audit)
+        except Exception as exc:
+            logger.warning("Failed to generate canonical shreeji-po-9921: %s", exc)
+            return None
+
+    def get_session_by_supplier_token(self, raw_token: str) -> Optional[AuditResponse]:
+        """
+        Fetches the AuditResponse for a public supplier magic link capability token.
+        Strictly compares SHA-256(raw_token) against stored supplier_token_hash.
+        GET calls have ZERO DB write side effects.
+        """
+        raw_token = (raw_token or "").strip()
+        if not raw_token:
+            return None
+
+        if raw_token == "shreeji-po-9921":
+            if "shreeji-po-9921" in self._sessions:
+                return _sanitize_public_session(self._sessions["shreeji-po-9921"])
+            return self._build_canonical_sample_in_memory()
+
+        token_hash = _hash_token(raw_token)
+        retention_hours = config.get_retention_hours()
+
+        # 1. Check Supabase by hashed supplier token
+        if self._supabase:
+            try:
+                res = (
+                    self._supabase.table("shipments")
+                    .select("*")
+                    .eq("audit_payload->>supplier_token_hash", token_hash)
+                    .limit(1)
+                    .execute()
+                )
+                if res.data and len(res.data) > 0:
+                    row = res.data[0]
+                    tok = row["session_token"]
+                    session = AuditResponse.model_validate(row["audit_payload"])
+                    if _is_session_expired(getattr(session, "updated_at", None), retention_hours):
+                        return None
+                    self._sessions[tok] = session
+                    self._owners[tok] = row["owner_id"]
+                    session.decision_trail = _deduplicate_decision_trail(getattr(session, "decision_trail", []) or [])
+                    return _sanitize_public_session(session)
+            except Exception as exc:
+                logger.warning("Supabase supplier token lookup failed: %s", exc)
+
+        # 2. Check local memory cache
+        for tok, session in list(self._sessions.items()):
+            if getattr(session, "supplier_token_hash", None) == token_hash:
+                if _is_session_expired(getattr(session, "updated_at", None), retention_hours):
+                    return None
+                if getattr(session, "decision_trail", None):
+                    session.decision_trail = _deduplicate_decision_trail(session.decision_trail)
+                return _sanitize_public_session(session)
+
+        return None
+
+    def _get_raw_session_internal(self, token: str) -> Optional[AuditResponse]:
+        """Internal helper returning the mutable stored AuditResponse (including supplier_token_hash)."""
+        if token in self._sessions:
+            return self._sessions[token]
         if self._supabase:
             try:
                 res = (
@@ -594,69 +810,12 @@ class SessionStore:
                     session = AuditResponse.model_validate(row["audit_payload"])
                     self._sessions[token] = session
                     self._owners[token] = row["owner_id"]
-                    session.decision_trail = _deduplicate_decision_trail(getattr(session, "decision_trail", []) or [])
                     return session
             except Exception as exc:
-                logger.warning("Supabase get_session failed for token %s: %s", token, exc)
-
-        # 2. Check local memory
-        if token in self._sessions:
-            session = self._sessions[token]
-            if getattr(session, "decision_trail", None):
-                session.decision_trail = _deduplicate_decision_trail(session.decision_trail)
-            return session
-
-        # 3. Check local disk cache fallback (loads canonical pre-seeded packets like shreeji-po-9921)
-        self._load_from_disk()
-        if token in self._sessions:
-            if self._supabase:
-                try:
-                    s = self._sessions[token]
-                    owner_id = self._owners.get(token, "sandbox_default")
-                    po_num = s.packet.buyer_po.po_number if (s.packet and s.packet.buyer_po) else "PO"
-                    inv_num = s.packet.commercial_invoice.invoice_number if (s.packet and s.packet.commercial_invoice) else "INV"
-                    now_iso = datetime.now(timezone.utc).isoformat()
-                    self._supabase.table("shipments").upsert({
-                        "session_token": token,
-                        "owner_id": owner_id,
-                        "po_invoice_key": f"{po_num}::{inv_num}",
-                        "audit_payload": s.model_dump(mode="json"),
-                        "updated_at": now_iso,
-                    }).execute()
-                    logger.info("Auto-synced disk token '%s' into Supabase", token)
-                except Exception as exc:
-                    logger.warning("Failed to auto-sync disk session '%s' to Supabase: %s", token, exc)
-            session = self._sessions[token]
-            if getattr(session, "decision_trail", None):
-                session.decision_trail = _deduplicate_decision_trail(session.decision_trail)
-            return session
-
-        # 4. Canonical alias fallback: if token is shreeji-po-9921, generate on demand
+                logger.warning("Supabase internal lookup failed for %s: %s", token, exc)
         if token == "shreeji-po-9921":
-            try:
-                from app.services.extractor import build_mock_packet, extracted_to_shipment_packet
-                from app.services.linter import run_deterministic_audit
-                packet = extracted_to_shipment_packet(build_mock_packet())
-                seed_audit = run_deterministic_audit(packet=packet, session_token="shreeji-po-9921", revision_number=1)
-                self._sessions["shreeji-po-9921"] = seed_audit
-                self._owners["shreeji-po-9921"] = "sandbox_default"
-                if self._supabase:
-                    try:
-                        self._supabase.table("shipments").upsert({
-                            "session_token": "shreeji-po-9921",
-                            "owner_id": "sandbox_default",
-                            "po_invoice_key": "PO-PCR-45012::SHR/EXP/26-27/0412",
-                            "audit_payload": seed_audit.model_dump(mode="json"),
-                            "updated_at": datetime.now(timezone.utc).isoformat(),
-                        }).execute()
-                    except Exception as exc:
-                        logger.warning("Failed to upsert shreeji-po-9921: %s", exc)
-                if getattr(seed_audit, "decision_trail", None):
-                    seed_audit.decision_trail = _deduplicate_decision_trail(seed_audit.decision_trail)
-                return seed_audit
-            except Exception as exc:
-                logger.warning("Failed to generate canonical shreeji-po-9921: %s", exc)
-
+            self._build_canonical_sample_in_memory()
+            return self._sessions.get("shreeji-po-9921")
         return None
 
     def get_session_files(self, token: str) -> Dict[str, Any]:
@@ -680,7 +839,7 @@ class SessionStore:
         3. Identifies fixed items and flags them as CLEARED_BY_REVISION
         4. Increments revision number and updates Supabase while keeping original owner_id
         """
-        old_audit = self.get_session(token)
+        old_audit = self._get_raw_session_internal(token)
         if old_audit:
             unresolved = (
                 old_audit.summary.unresolved_count
@@ -692,7 +851,7 @@ class SessionStore:
             )
             is_reopened = getattr(old_audit, "reopened_for_revision", False)
             if unresolved == 0 and not is_reopened:
-                raise ValueError("Shipment packet is already cleared and locked for customs filing")
+                raise ValueError("Shipment packet is already reconciled and locked")
 
         old_revision = old_audit.revision_number if old_audit else 1
         new_revision = old_revision + 1
@@ -701,6 +860,7 @@ class SessionStore:
         new_audit.revision_number = new_revision
         new_audit.reopened_for_revision = False
         new_audit.updated_at = datetime.now(timezone.utc).isoformat()
+        new_audit.supplier_token = None
 
         # Preserve security metadata from previous revision
         if old_audit:
@@ -708,6 +868,8 @@ class SessionStore:
                 new_audit.link_expires_at = old_audit.link_expires_at
             if getattr(old_audit, "link_revoked", None) is not None:
                 new_audit.link_revoked = old_audit.link_revoked
+            if getattr(old_audit, "supplier_token_hash", None):
+                new_audit.supplier_token_hash = old_audit.supplier_token_hash
 
         # Identity guardrail: if the revised document references a different PO or supplier,
         # it is an invalid document upload for this session. Do NOT auto-resolve prior conflicts.
@@ -758,7 +920,7 @@ class SessionStore:
                     auto_resolved_ids.append(old_d.id)
                     fixed_item = old_d.model_copy(deep=True)
                     fixed_item.resolution_state = "CLEARED_BY_REVISION"
-                    fixed_item.resolution_reason_chip = f"Cleared by Supplier Upload (Rev v{new_revision})"
+                    fixed_item.resolution_reason_chip = f"Reconciled by Supplier Upload (Rev v{new_revision})"
                     fixed_item.resolved_by = f"Supplier Upload (Rev v{new_revision})"
                     fixed_item.resolved_at = datetime.now(timezone.utc).strftime("%H:%M:%S")
 
@@ -834,7 +996,7 @@ class SessionStore:
                 "previous_state": "UNRESOLVED",
                 "new_state": "CLEARED_BY_REVISION",
                 "action": "CLEARED_BY_REVISION",
-                "reason_chip": fixed_item.resolution_reason_chip or f"Cleared by Supplier Upload (Rev v{new_revision})",
+                "reason_chip": fixed_item.resolution_reason_chip or f"Reconciled by Supplier Upload (Rev v{new_revision})",
                 "note": fixed_item.resolution_note,
                 "actor_role": "SUPPLIER_PORTAL",
                 "actor_name": f"Supplier Upload (Rev v{new_revision})",
@@ -870,13 +1032,16 @@ class SessionStore:
 
         new_audit.auto_resolved_in_latest_rev = auto_resolved_ids
 
-        unresolved, status_str = derive_audit_status(new_audit.discrepancies)
+        unresolved, status_str = derive_audit_status(
+            new_audit.discrepancies, getattr(new_audit, "low_confidence_fields", None)
+        )
         new_audit.summary.unresolved_count = unresolved
         new_audit.summary.status = status_str
 
         if new_files:
             stored = self._files.setdefault(token, {})
             stored.update(new_files)
+            stored["_stored_at"] = new_audit.updated_at
 
         owner_id = self._owners.get(token, "sandbox_default")
 
@@ -895,7 +1060,7 @@ class SessionStore:
         if not self._supabase:
             self._save_to_disk()
 
-        return new_audit
+        return _sanitize_public_session(new_audit)
 
     def resolve_discrepancy(
         self,
@@ -907,12 +1072,20 @@ class SessionStore:
         Updates the resolution state of a specific discrepancy inside the session
         and commits to Supabase.
         """
-        session = self.get_session(token)
+        session = self._get_raw_session_internal(token)
         if not session:
             raise KeyError(f"Audit session '{token}' not found.")
 
         if patch_data.actor_role == "SUPPLIER_PORTAL" and patch_data.resolution_state == "ACCEPTED_EXCEPTION":
             raise PermissionError("Suppliers cannot approve commercial exceptions or waivers for their own documents.")
+
+        if discrepancy_id == "DISC-LUT-ARN":
+            if patch_data.resolution_state == "ESCALATED_TO_BROKER":
+                raise ValueError(
+                    "Missing LUT ARN is an Indian export-tax reference only the supplier can fix and cannot be escalated to a US Customs Broker."
+                )
+            if patch_data.resolution_state == "ACCEPTED_EXCEPTION" and not (patch_data.resolution_note and patch_data.resolution_note.strip()):
+                raise ValueError("Explicit sign-off reason is required to waive Missing LUT ARN.")
 
         actor_name = (
             "US Buyer Import Specialist"
@@ -980,7 +1153,9 @@ class SessionStore:
         _append_decision_entry(session.decision_trail, log_entry)
 
         # Recompute unresolved count and overall status
-        unresolved, status_str = derive_audit_status(session.discrepancies)
+        unresolved, status_str = derive_audit_status(
+            session.discrepancies, getattr(session, "low_confidence_fields", None)
+        )
         session.summary.unresolved_count = unresolved
         session.summary.status = status_str
         session.updated_at = datetime.now(timezone.utc).isoformat()
@@ -1000,7 +1175,7 @@ class SessionStore:
         if not self._supabase:
             self._save_to_disk()
 
-        return session
+        return _sanitize_public_session(session)
 
     # -------------------------------------------------------------------------
     # 4b. Magic Link Security: Rotate or Revoke Link
@@ -1012,13 +1187,11 @@ class SessionStore:
         revoke: bool = False,
     ) -> AuditResponse:
         """
-        Rotates or revokes the supplier magic link token for a session.
-        If revoke=True: sets link_revoked=True.
-        If revoke=False: generates a new session_token, moves files and owner records,
-        resets link_revoked=False, and resets link_expires_at to +7 days from now.
-        Returns the updated AuditResponse.
+        Rotates or revokes the supplier magic link capability token for a session.
+        Stores only SHA-256(supplier_token) in DB while keeping buyer's session_token stable.
+        Returns AuditResponse with ephemeral supplier_token once when rotating.
         """
-        session = self.get_session(token)
+        session = self._get_raw_session_internal(token)
         if not session:
             raise KeyError(f"Session '{token}' not found")
 
@@ -1033,7 +1206,7 @@ class SessionStore:
         if revoke:
             if getattr(session, "link_revoked", False):
                 logger.info("rotate_magic_link (revoke) idempotent no-op for %s: link is already revoked", token)
-                return session
+                return _sanitize_public_session(session)
 
             session.link_revoked = True
             session.updated_at = now_iso
@@ -1067,13 +1240,14 @@ class SessionStore:
             self._sessions[token] = session
             if not self._supabase:
                 self._save_to_disk()
-            return session
+            return _sanitize_public_session(session)
 
-        # Rotate / Regenerate link
-        new_token = f"shp_{secrets.token_urlsafe(16)}"
+        # Rotate / Mint high-entropy supplier capability token (stored hashed)
+        raw_supplier_token = f"sup_{secrets.token_urlsafe(32)}"
         new_expires_at = (now + timedelta(days=7)).isoformat()
 
-        session.session_token = new_token
+        session.supplier_token_hash = _hash_token(raw_supplier_token)
+        session.supplier_token = None
         session.link_revoked = False
         session.link_expires_at = new_expires_at
         session.updated_at = now_iso
@@ -1088,7 +1262,7 @@ class SessionStore:
             "new_state": "ACTIVE",
             "action": "ROTATED",
             "reason_chip": "Security Guardrail",
-            "note": f"Buyer regenerated supplier magic link (Expires in 7 days: {new_expires_at[:10]}). Previous token invalidated.",
+            "note": f"Buyer generated/rotated supplier magic link (Expires in 7 days: {new_expires_at[:10]}). Previous token invalidated.",
             "actor_role": "BUYER_ADMIN",
             "actor_name": "Compliance Admin",
             "timestamp": now.strftime("%H:%M:%S"),
@@ -1096,35 +1270,18 @@ class SessionStore:
 
         if self._supabase:
             try:
-                self._supabase.table("shipments").delete().eq("session_token", token).execute()
-                po_num = session.packet.buyer_po.po_number if (session.packet and session.packet.buyer_po) else "PO"
-                inv_num = session.packet.commercial_invoice.invoice_number if (session.packet and session.packet.commercial_invoice) else "INV"
-                self._supabase.table("shipments").insert({
-                    "session_token": new_token,
-                    "owner_id": actual_owner or "sandbox_default",
-                    "po_invoice_key": f"{po_num}::{inv_num}",
+                self._supabase.table("shipments").update({
                     "audit_payload": session.model_dump(mode="json"),
                     "updated_at": now_iso,
-                }).execute()
+                }).eq("session_token", token).execute()
             except Exception as exc:
                 logger.warning("Supabase rotate_magic_link failed: %s", exc)
 
-        # Move memory references
-        self._sessions.pop(token, None)
-        self._sessions[new_token] = session
-
-        if token in self._owners:
-            self._owners[new_token] = self._owners.pop(token)
-        else:
-            self._owners[new_token] = actual_owner or "sandbox_default"
-
-        if token in self._files:
-            self._files[new_token] = self._files.pop(token)
-
+        self._sessions[token] = session
         if not self._supabase:
             self._save_to_disk()
 
-        return session
+        return _sanitize_public_session(session, include_supplier_token=raw_supplier_token)
 
     # -------------------------------------------------------------------------
     # 4c. Reopen Locked / Cleared Shipment Packet for Revision
@@ -1140,7 +1297,7 @@ class SessionStore:
         - Resets resolved discrepancies to REVISION_REQUESTED so unresolved_count > 0.
         - Updates overall status and logs a cryptographic chained decision trail entry.
         """
-        session = self.get_session(token)
+        session = self._get_raw_session_internal(token)
         if not session:
             raise KeyError(f"Session '{token}' not found")
 
@@ -1157,7 +1314,7 @@ class SessionStore:
 
         if is_already_reopened or is_recent_reopen:
             logger.info("reopen_shipment idempotent no-op for %s: already reopened", token)
-            return session
+            return _sanitize_public_session(session)
 
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat()
@@ -1183,7 +1340,7 @@ class SessionStore:
             "id": f"DEC-REOPEN-{secrets.token_urlsafe(6)}",
             "discrepancy_id": "REOPEN_SHIPMENT",
             "title": "Packet Reopened for Supplier Revision",
-            "previous_state": "CLEARED",
+            "previous_state": "RECONCILED",
             "new_state": "REOPENED_FOR_REVISION",
             "action": "REOPEN_FOR_REVISION",
             "reason_chip": "Buyer Action",
@@ -1207,7 +1364,7 @@ class SessionStore:
         self._sessions[token] = session
         if not self._supabase:
             self._save_to_disk()
-        return session
+        return _sanitize_public_session(session)
 
     # -------------------------------------------------------------------------
     # 4d. Extend Magic Link Expiration
@@ -1224,7 +1381,7 @@ class SessionStore:
         Idempotent: if current expiration is already within 1 hour of the target/clamped
         timestamp, does not advance further and does not append duplicate logs.
         """
-        session = self.get_session(token)
+        session = self._get_raw_session_internal(token)
         if not session:
             raise KeyError(f"Session '{token}' not found")
 
@@ -1256,7 +1413,7 @@ class SessionStore:
                         current_exp.isoformat(),
                         target_dt.isoformat(),
                     )
-                    return session
+                    return _sanitize_public_session(session)
             except Exception as exc:
                 logger.warning("Failed to parse link_expires_at: %s", exc)
 
@@ -1296,7 +1453,7 @@ class SessionStore:
         self._sessions[token] = session
         if not self._supabase:
             self._save_to_disk()
-        return session
+        return _sanitize_public_session(session)
 
     # -------------------------------------------------------------------------
     # 5. Delete & Reset Workspace

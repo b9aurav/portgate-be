@@ -93,6 +93,8 @@ class AuditResponse(BaseModel):
     reopened_for_revision: bool = False
     extraction_confidence_pct: float = 99.4
     low_confidence_fields: List[str] = Field(default_factory=list)
+    supplier_token_hash: Optional[str] = None
+    supplier_token: Optional[str] = None
 
 
 class ShipmentListItem(BaseModel):

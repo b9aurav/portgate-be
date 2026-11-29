@@ -355,6 +355,7 @@ def extracted_to_shipment_packet(
         exporter_country_iso=meta.exporter_country_iso or "IN",
         exporter_address=f"{meta.exporter_street or 'Plot 2301, GIDC Pandesara'}, {meta.exporter_city or 'Surat'}, {meta.exporter_state or 'Gujarat'}, {meta.exporter_postal or '394221'}, {meta.exporter_country_iso or 'IN'}",
         exporter_gstin=meta.exporter_gstin or None,
+        exporter_iec=meta.exporter_iec or None,
         export_tax_route=tax_route,
         lut_arn_number=meta.exporter_lut_arn or None,
         buyer_po_ref=inv_po_ref,
@@ -405,9 +406,16 @@ def extracted_to_shipment_packet(
         items=pl_items,
     )
 
+    pol = (meta.port_of_loading or "INMUN1").strip()
+    pod = (meta.port_of_discharge or "USLAX").strip()
+    city_state = (meta.importer_city_state or "").strip() or ("Los Angeles, CA" if pod.upper() == "USLAX" else "")
+
     return ShipmentPacket(
         shipment_id=shipment_id or meta.shipment_ref or "SHP-2026-8841",
-        corridor=f"{meta.port_of_loading or 'INMUN1'} -> {meta.port_of_discharge or 'USLAX'}",
+        corridor=f"{pol} -> {pod}",
+        port_of_loading=pol,
+        port_of_discharge=pod,
+        importer_city_state=city_state,
         buyer_po=buyer_po,
         commercial_invoice=commercial_invoice,
         packing_list=packing_list,

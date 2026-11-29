@@ -112,7 +112,7 @@ def calculate_extraction_confidence(packet: ShipmentPacket) -> tuple[float, list
     if not inv.exporter_name or inv.exporter_name == "Exporter":
         low_confidence_fields.append("commercial_invoice.exporter_name")
         deductions += 2.0
-    if not inv.exporter_gstin:
+    if (getattr(inv, "exporter_country_iso", "IN") or "IN").upper() == "IN" and not inv.exporter_gstin:
         low_confidence_fields.append("commercial_invoice.exporter_gstin")
         deductions += 1.0
     if inv.total_cartons_declared <= 0:
@@ -239,8 +239,11 @@ def build_audit_response(
     crit_count = sum(1 for f in findings if f.severity == "CRITICAL")
     warn_count = sum(1 for f in findings if f.severity == "WARNING")
 
+    confidence_pct, low_confidence_fields = calculate_extraction_confidence(packet)
+
     status = "VERIFIED_CLEAN"
-    if unresolved_count > 0:
+    if unresolved_count > 0 or len(low_confidence_fields) > 0:
+        # Fail closed: any unresolved finding or needs-review extraction field blocks Docs Reconciled
         status = "ACTION_REQUIRED"
     elif len(findings) > 0:
         status = "CLEARED_WITH_EXCEPTIONS"
@@ -410,6 +413,23 @@ def build_audit_response(
     inv_currency = getattr(inv, "currency", None) or "USD"
     po_currency = (getattr(po, "currency", None) if po else None) or inv_currency
 
+    corridor_str = getattr(packet, "corridor", None) or ""
+    corridor_parts = [p.strip() for p in corridor_str.split("->")] if "->" in corridor_str else []
+    pol = (
+        getattr(packet, "port_of_loading", None)
+        or (corridor_parts[0] if len(corridor_parts) >= 1 and corridor_parts[0] else None)
+        or "INMUN1"
+    )
+    pod = (
+        getattr(packet, "port_of_discharge", None)
+        or (corridor_parts[1] if len(corridor_parts) >= 2 and corridor_parts[1] else None)
+        or "USLAX"
+    )
+    importer_name_val = po.buyer_name if po else "Pacific Coast Retail Group LLC"
+    importer_city_val = getattr(packet, "importer_city_state", None)
+    if importer_city_val is None or importer_city_val == "":
+        importer_city_val = "Los Angeles, CA" if pod.upper() == "USLAX" and "Pacific Coast" in importer_name_val else ""
+
     metadata_ui: Dict[str, Any] = {
         "po_number": po.po_number if po else (inv.buyer_po_ref or "PO-UNKNOWN"),
         "buyer_po_ref": inv_declared_po,
@@ -425,14 +445,14 @@ def build_audit_response(
         "exporter_state": exp_state,
         "exporter_postal": exp_postal,
         "exporter_country_iso": exp_country,
-        "exporter_gstin": inv.exporter_gstin or "24AABCS1429B1Z5",
-        "exporter_iec": "5214098211",
+        "exporter_gstin": inv.exporter_gstin or "",
+        "exporter_iec": getattr(inv, "exporter_iec", None) or "",
         "exporter_lut_arn": inv.lut_arn_number or "",
         "export_tax_route": inv.export_tax_route,
-        "importer_name": po.buyer_name if po else "Pacific Coast Retail Group LLC",
-        "importer_city_state": "Los Angeles, CA",
-        "port_of_loading": "INMUN1",
-        "port_of_discharge": "USLAX",
+        "importer_name": importer_name_val,
+        "importer_city_state": importer_city_val,
+        "port_of_loading": pol,
+        "port_of_discharge": pod,
         "incoterm": getattr(inv, "incoterms", None) or (po.incoterms if po else "FOB Mundra"),
         "currency": inv_currency,
         "po_incoterm": po.incoterms if po else "FOB Mundra",
@@ -449,7 +469,6 @@ def build_audit_response(
     )
 
     expires_at = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
-    confidence_pct, low_confidence_fields = calculate_extraction_confidence(packet)
 
     return AuditResponse(
         session_token=session_token,

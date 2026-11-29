@@ -795,25 +795,26 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 )
             )
 
-    # 9. RULE-C02-EXPORT-GST-ROUTE (WARNING)
+    # 9. RULE-C02-EXPORT-GST-ROUTE (CRITICAL hard conflict — supplier-only Indian export-tax reference)
     if inv.export_tax_route == "LUT_BOND" and not (inv.lut_arn_number and inv.lut_arn_number.strip()):
         desc_lut = (
             "Invoice indicates zero-rated export under Letter of Undertaking (IGST = $0.00), "
-            "but the mandatory CBIC LUT Application Reference Number (ARN) is omitted from the header."
+            "but the Indian CBIC LUT Application Reference Number (ARN) is omitted from the header. "
+            "Only the supplier can supply or correct this Indian export-tax reference."
         )
         findings.append(
             DiscrepancyItem(
                 id="DISC-LUT-ARN",
                 rule_id="RULE-C02-EXPORT-GST-ROUTE",
-                category="COMPLIANCE_ADVISORY",
-                severity="WARNING",
-                sev="warn",
+                category="DETERMINISTIC_CONFLICT",
+                severity="CRITICAL",
+                sev="crit",
                 cells=["inv-lut"],
                 locs=[["inv", "Commercial Invoice"]],
                 body=desc_lut,
-                impact="Without LUT/Bond ARN, Indian Customs and CBP will treat shipment as non-exempt, requiring IGST payment or bond.",
-                fix="Supplier must obtain LUT from GST portal and print ARN on Tally Invoice header.",
-                title="Missing LUT Bond ARN for Zero-Rated Export (LUT Route Selected)",
+                impact="Indian export-tax reference missing for zero-rated LUT shipment; blocks reconciliation unless supplier updates the invoice or buyer records an explicit sign-off with a reason.",
+                fix="Supplier must print a valid FY LUT ARN on the Commercial Invoice header (or confirm IGST payment route).",
+                title="Missing LUT Bond ARN for Zero-Rated Export (Supplier Fix Required)",
                 description=desc_lut,
                 source_doc_a="Commercial Invoice",
                 source_field_a="export_tax_route",
@@ -823,8 +824,8 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 source_val_b="MISSING",
                 highlight_cells=["inv-lut"],
                 recommended_actions=[
-                    "Add valid FY LUT ARN reference on Tally Invoice header",
-                    "Or confirm shipment is exported under IGST Payment route",
+                    "Supplier: Add valid FY LUT ARN reference on Commercial Invoice header and re-upload",
+                    "Or Buyer: Record an explicit sign-off with a written reason if handled offline",
                 ],
             )
         )

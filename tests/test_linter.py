@@ -279,7 +279,7 @@ def test_hs_6digit_root_mismatch(clean_packet: ShipmentPacket):
 
 
 def test_missing_lut_arn_validation(clean_packet: ShipmentPacket):
-    """Missing Indian export LUT ARN when export_tax_route is 'LUT_BOND' triggers DISC-LUT-ARN."""
+    """Missing Indian export LUT ARN when export_tax_route is 'LUT_BOND' triggers DISC-LUT-ARN as a CRITICAL hard conflict."""
     packet = copy.deepcopy(clean_packet)
     packet.commercial_invoice.export_tax_route = "LUT_BOND"
     packet.commercial_invoice.lut_arn_number = ""
@@ -288,8 +288,8 @@ def test_missing_lut_arn_validation(clean_packet: ShipmentPacket):
     lut_disc = next((f for f in findings if f.id == "DISC-LUT-ARN"), None)
     assert lut_disc is not None, "DISC-LUT-ARN must be triggered when LUT ARN is empty"
     assert lut_disc.rule_id == "RULE-C02-EXPORT-GST-ROUTE"
-    assert lut_disc.category == "COMPLIANCE_ADVISORY"
-    assert lut_disc.severity == "WARNING"
+    assert lut_disc.category == "DETERMINISTIC_CONFLICT"
+    assert lut_disc.severity == "CRITICAL"
 
     # None lut_arn_number also triggers
     packet.commercial_invoice.lut_arn_number = None
@@ -375,9 +375,9 @@ def test_dirty_packet_v1_contains_all_discrepancy_classes(dirty_packet_v1: Shipm
 
     audit = run_deterministic_audit(dirty_packet_v1)
     assert audit.summary.status == "ACTION_REQUIRED"
-    assert audit.summary.deterministic_conflicts == 5
+    assert audit.summary.deterministic_conflicts == 6
     assert audit.summary.commercial_variances == 2
-    assert audit.summary.compliance_advisories == 2
+    assert audit.summary.compliance_advisories == 1
     assert audit.summary.unresolved_count == 9
 
 

@@ -79,6 +79,7 @@ class CommercialInvoice(BaseModel):
     exporter_country_iso: Optional[str] = "IN"
     exporter_address: Optional[str] = None
     exporter_gstin: Optional[str] = None
+    exporter_iec: Optional[str] = None
     export_tax_route: Literal["LUT_BOND", "IGST_PAYMENT", "UNKNOWN"] = "LUT_BOND"
     lut_arn_number: Optional[str] = None
     igst_amount_usd: Optional[float] = 0.0
@@ -116,7 +117,10 @@ class PackingList(BaseModel):
 
 class ShipmentPacket(BaseModel):
     shipment_id: str = "SHP-2026-8841"
-    corridor: str = "IN-MUN -> US-LAX"
+    corridor: str = "INMUN1 -> USLAX"
+    port_of_loading: Optional[str] = "INMUN1"
+    port_of_discharge: Optional[str] = "USLAX"
+    importer_city_state: Optional[str] = "Los Angeles, CA"
     buyer_po: Optional[BuyerPO] = None
     commercial_invoice: CommercialInvoice
     packing_list: PackingList

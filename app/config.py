@@ -22,9 +22,72 @@ ALLOWED_ORIGINS: list[str] = (
     else [o.strip() for o in _raw_origins.split(",") if o.strip()]
 )
 
-MAX_FILE_BYTES: int = 20 * 1024 * 1024  # 20 MB limit per document
+MAX_FILE_BYTES: int = int(os.getenv("DEMO_MAX_FILE_BYTES", str(3 * 1024 * 1024)))  # 3 MB limit per PDF
+MAX_PDF_PAGES: int = int(os.getenv("DEMO_MAX_PDF_PAGES", "10"))
+MAX_FILES_PER_AUDIT: int = int(os.getenv("DEMO_MAX_FILES_PER_AUDIT", "3"))
+
 LOG_LEVEL: str = os.getenv("LOG_LEVEL", "info").lower()
 SESSIONS_PERSIST_DIR: Path = _base_dir / "data" / "sessions"
+
+# ---------------------------------------------------------------------------
+# Demo Abuse & Cost Protection Configuration (Dynamic helpers for env overrides)
+# ---------------------------------------------------------------------------
+def is_demo_uploads_enabled() -> bool:
+    raw = os.getenv("DEMO_UPLOADS_ENABLED", "true").strip().lower()
+    return raw not in ("false", "0", "no", "off")
+
+
+def get_daily_extraction_cap() -> int:
+    try:
+        return max(0, int(os.getenv("DEMO_DAILY_EXTRACTION_CAP", "100")))
+    except ValueError:
+        return 100
+
+
+def get_rate_limit_hourly() -> int:
+    try:
+        return max(1, int(os.getenv("DEMO_RATE_LIMIT_HOURLY", "5")))
+    except ValueError:
+        return 5
+
+
+def get_rate_limit_daily() -> int:
+    try:
+        return max(1, int(os.getenv("DEMO_RATE_LIMIT_DAILY", "15")))
+    except ValueError:
+        return 15
+
+
+def get_max_file_bytes() -> int:
+    try:
+        return max(1024, int(os.getenv("DEMO_MAX_FILE_BYTES", str(MAX_FILE_BYTES))))
+    except ValueError:
+        return MAX_FILE_BYTES
+
+
+def get_max_pdf_pages() -> int:
+    try:
+        return max(1, int(os.getenv("DEMO_MAX_PDF_PAGES", str(MAX_PDF_PAGES))))
+    except ValueError:
+        return MAX_PDF_PAGES
+
+
+def get_retention_hours() -> int:
+    try:
+        return max(1, int(os.getenv("DEMO_RETENTION_HOURS", "24")))
+    except ValueError:
+        return 24
+
+
+def get_turnstile_secret_key() -> str:
+    return os.getenv("TURNSTILE_SECRET_KEY", "").strip()
+
+
+def get_upstash_redis_config() -> tuple[str, str]:
+    url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
+    token = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
+    return url, token
+
 
 # ---------------------------------------------------------------------------
 # Supabase Persistence Configuration

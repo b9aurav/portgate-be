@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import copy
 import logging
+import re
 import secrets
 from datetime import datetime, timezone
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile, status
 
 from app import config
 from app.schemas.api import AuditResponse, PatchResolutionRequest, ShipmentListItem
@@ -28,6 +29,7 @@ from app.services.extractor import (
     extracted_to_shipment_packet,
 )
 from app.services.linter import run_deterministic_lint
+from app.services.rate_limiter import rate_limiter, verify_turnstile_token
 from app.services.serializer import build_audit_response
 from app.services.session_store import session_store
 
@@ -129,23 +131,78 @@ async def get_current_owner_id(
 # ---------------------------------------------------------------------------
 # Upload Helper & Strict PDF Validation
 # ---------------------------------------------------------------------------
-def validate_pdf_upload(file_bytes: bytes, filename: str = "document.pdf") -> None:
+_ALLOWED_PDF_MIME_TYPES = {"application/pdf", "application/x-pdf"}
+
+
+def _get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        first_ip = forwarded.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    real_ip = request.headers.get("x-real-ip", "").strip()
+    if real_ip:
+        return real_ip
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _count_pdf_pages(file_bytes: bytes) -> int:
+    """
+    Counts PDF pages using pypdfium2, with a lightweight structural fallback for minimal test PDFs.
+    """
+    try:
+        import pypdfium2 as pdfium  # type: ignore
+
+        doc = pdfium.PdfDocument(file_bytes)
+        try:
+            return len(doc)
+        finally:
+            doc.close()
+    except Exception:
+        return len(re.findall(rb"/Type\s*/Page\b(?!s\b)", file_bytes))
+
+
+def validate_pdf_upload(
+    file_bytes: bytes,
+    filename: str = "document.pdf",
+    content_type: Optional[str] = None,
+) -> None:
     """
     Validates uploaded PDF bytes for integrity and security:
+    - Allowed file type (.pdf extension / application/pdf MIME)
     - 0-byte check (422 Unprocessable Entity)
-    - 15 MB limit (413 Payload Too Large)
+    - 3 MB limit (413 Payload Too Large)
     - %PDF- magic bytes check (400 Bad Request)
+    - Max 10 pages check (400 Bad Request)
     - Embedded JavaScript execution vectors: /JavaScript or /JS (400 Bad Request)
     """
+    if filename and "." in filename and not filename.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported file type for '{filename}'. Only PDF (.pdf) files are allowed.",
+        )
+
+    if content_type:
+        norm_ct = content_type.split(";")[0].strip().lower()
+        if norm_ct and norm_ct != "application/octet-stream" and norm_ct not in _ALLOWED_PDF_MIME_TYPES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported content type '{norm_ct}' for '{filename}'. Only PDF files are allowed.",
+            )
+
     if not file_bytes:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Uploaded file '{filename}' is empty (0 bytes).",
         )
-    if len(file_bytes) > config.MAX_FILE_BYTES:
+    max_bytes = config.get_max_file_bytes()
+    if len(file_bytes) > max_bytes:
+        max_mb = max_bytes / (1024 * 1024)
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"Uploaded file '{filename}' exceeds {config.MAX_FILE_BYTES // (1024 * 1024)} MB limit.",
+            detail=f"Uploaded file '{filename}' exceeds {max_mb:g} MB limit.",
         )
     if not file_bytes.startswith(b"%PDF-"):
         raise HTTPException(
@@ -162,6 +219,13 @@ def validate_pdf_upload(file_bytes: bytes, filename: str = "document.pdf") -> No
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Security violation in '{filename}': Executable JavaScript (/JavaScript or /JS) in PDF is not permitted.",
         )
+    max_pages = config.get_max_pdf_pages()
+    page_count = _count_pdf_pages(file_bytes)
+    if page_count > max_pages:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Uploaded file '{filename}' has {page_count} pages, exceeding the {max_pages}-page demo limit.",
+        )
 
 
 async def _read_upload(upload: UploadFile, label: str) -> bytes:
@@ -170,7 +234,8 @@ async def _read_upload(upload: UploadFile, label: str) -> bytes:
     else:
         data = await upload.read()
     filename = getattr(upload, "filename", None) or label
-    validate_pdf_upload(data, filename)
+    content_type = getattr(upload, "content_type", None)
+    validate_pdf_upload(data, filename, content_type=content_type)
     return data
 
 
@@ -190,6 +255,10 @@ async def health():
         "gemini_model": config.GEMINI_MODEL,
         "api_key_configured": bool(config.GOOGLE_API_KEY),
         "active_sessions": len(session_store.raw_sessions),
+        "uploads_enabled": config.is_demo_uploads_enabled(),
+        "max_file_bytes": config.get_max_file_bytes(),
+        "max_pdf_pages": config.get_max_pdf_pages(),
+        "daily_extraction_cap": config.get_daily_extraction_cap(),
     }
 
 
@@ -233,6 +302,12 @@ def get_shipment(token: str, owner_id: str = Depends(get_current_owner_id)) -> A
         owner_id = "sandbox_default"
     session = session_store.get_session(token)
     if not session:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Shipment session '{token}' not found.",
+        )
+    actual_owner = session_store.get_owner(token)
+    if token != "shreeji-po-9921" and actual_owner and actual_owner != owner_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Shipment session '{token}' not found.",
@@ -336,6 +411,36 @@ def rotate_magic_link(
 
 
 @router.post(
+    "/api/shipments/{token}/supplier-link",
+    response_model=AuditResponse,
+    summary="Mint or rotate a high-entropy supplier magic link token for a shipment",
+)
+def mint_supplier_link(
+    token: str,
+    owner_id: str = Depends(get_current_owner_id),
+) -> AuditResponse:
+    if not isinstance(owner_id, str):
+        owner_id = "sandbox_default"
+    try:
+        return session_store.rotate_magic_link(token=token, owner_id=owner_id, revoke=False)
+    except KeyError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Shipment session '{token}' not found",
+        )
+    except PermissionError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Unauthorized to modify this shipment session",
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to generate supplier link: {str(exc)}",
+        )
+
+
+@router.post(
     "/api/workspace/reset",
     summary="Reset sandbox workspace to fresh initial demo state",
 )
@@ -392,15 +497,31 @@ async def claim_workspace(
     summary="Run initial 3-way pre-shipment compliance audit and initialize revision session",
 )
 async def audit(
+    request: Request,
     po_pdf: Annotated[UploadFile, File(description="US Buyer Purchase Order (PDF)")],
     inv_pdf: Annotated[UploadFile, File(description="Commercial Invoice (PDF)")],
     pl_pdf: Annotated[UploadFile, File(description="Packing List (PDF)")],
     tolerance_pct: Annotated[float, Form(ge=0.0, le=25.0)] = 5.0,
     mock: Annotated[bool, Form()] = False,
+    cf_turnstile_token: Annotated[Optional[str], Form()] = None,
     owner_id: str = Depends(get_current_owner_id),
 ) -> AuditResponse:
     if not isinstance(owner_id, str):
         owner_id = "sandbox_default"
+
+    if hasattr(request, "form"):
+        try:
+            form_data = await request.form()
+            uploaded_file_count = sum(1 for _, val in form_data.multi_items() if hasattr(val, "filename"))
+            if uploaded_file_count > config.MAX_FILES_PER_AUDIT:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Maximum {config.MAX_FILES_PER_AUDIT} files allowed per audit.",
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            pass
 
     po_bytes = await _read_upload(po_pdf, "Buyer PO PDF")
     inv_bytes = await _read_upload(inv_pdf, "Commercial Invoice PDF")
@@ -410,6 +531,14 @@ async def audit(
         logger.info("Mock mode requested: generating test packet for owner %s", owner_id)
         extracted = build_mock_packet()
     else:
+        if not config.is_demo_uploads_enabled():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Live PDF uploads are temporarily disabled in this demo. Sample shipments remain available.",
+            )
+        client_ip = _get_client_ip(request)
+        await verify_turnstile_token(cf_turnstile_token, client_ip)
+        await rate_limiter.check_and_consume_extraction_quota(owner_id, client_ip)
         try:
             logger.info("Extracting 3 PDFs with Gemini multimodal ingestion for owner %s", owner_id)
             extracted = extract_shipment_packet(po_bytes, inv_bytes, pl_bytes)
@@ -499,7 +628,7 @@ def _check_supplier_magic_link_active(session: Optional[AuditResponse]) -> Audit
     summary="Fetch current audit session state by token",
 )
 async def get_session(token: str) -> AuditResponse:
-    session = session_store.get_session(token)
+    session = session_store.get_session_by_supplier_token(token)
     return _check_supplier_magic_link_active(session)
 
 
@@ -512,10 +641,12 @@ async def get_session(token: str) -> AuditResponse:
     summary="Supplier uploads revised Invoice and/or Packing List PDFs",
 )
 async def re_audit(
+    request: Request,
     token: str,
     invoice_file: Optional[UploadFile] = File(None),
     packing_list_file: Optional[UploadFile] = File(None),
     mock: Optional[bool] = Form(False),
+    cf_turnstile_token: Annotated[Optional[str], Form()] = None,
 ) -> AuditResponse:
     if not invoice_file and not packing_list_file and not mock:
         raise HTTPException(
@@ -523,10 +654,11 @@ async def re_audit(
             detail="At least one revised file (Commercial Invoice or Packing List) must be provided.",
         )
 
-    raw_session = session_store.get_session(token)
+    raw_session = session_store.get_session_by_supplier_token(token)
     existing_audit = _check_supplier_magic_link_active(raw_session)
+    session_key = existing_audit.session_token
 
-    # Guardrail: Lock packet when already cleared unless reopened for revision by buyer
+    # Guardrail: Lock packet when already reconciled unless reopened for revision by buyer
     unresolved_count = (
         existing_audit.summary.unresolved_count
         if existing_audit.summary
@@ -539,12 +671,11 @@ async def re_audit(
     if unresolved_count == 0 and not is_reopened:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Shipment packet is already cleared and locked for customs filing.",
+            detail="Shipment packet is already reconciled and locked.",
         )
 
-    stored_files = session_store.get_session_files(token)
+    stored_files = session_store.get_session_files(session_key)
     po_bytes = stored_files.get("po", b"")
-    stored_mock = stored_files.get("mock", False)
     tolerance_pct = stored_files.get("tolerance_pct", 5.0)
 
     # Read uploaded file bytes
@@ -562,18 +693,34 @@ async def re_audit(
     # Detect if this is an explicit synthetic mock test run or simulation
     is_sample = (
         bool(mock)
-        or (invoice_file and getattr(invoice_file, "filename", "") in ("sample_revised.pdf", "dummy.pdf", "mock.pdf"))
-        or (packing_list_file and getattr(packing_list_file, "filename", "") in ("sample_revised.pdf", "dummy.pdf", "mock.pdf"))
-        or (invoice_file and len(new_inv_bytes) < 300 and b"Catalog" in new_inv_bytes)
-        or (packing_list_file and len(new_pl_bytes) < 300 and b"Catalog" in new_pl_bytes)
+        or (
+            invoice_file
+            and getattr(invoice_file, "filename", "") in ("sample_revised.pdf", "dummy.pdf", "mock.pdf")
+            and len(new_inv_bytes) < 300
+        )
+        or (
+            packing_list_file
+            and getattr(packing_list_file, "filename", "") in ("sample_revised.pdf", "dummy.pdf", "mock.pdf")
+            and len(new_pl_bytes) < 300
+        )
     )
 
     if is_sample:
-        logger.info("Sample/simulated revision triggered for session %s: applying clean revised packet", token)
+        logger.info("Sample/simulated revision triggered for session %s: applying clean revised packet", session_key)
         updated_packet = build_mock_revised_packet(existing_audit.packet)
     else:
+        if not config.is_demo_uploads_enabled():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Live PDF uploads are temporarily disabled in this demo. Sample shipments remain available.",
+            )
+        client_ip = _get_client_ip(request)
+        await verify_turnstile_token(cf_turnstile_token, client_ip)
+        existing_owner = session_store.get_owner(session_key) or "supplier_portal"
+        await rate_limiter.check_and_consume_extraction_quota(existing_owner, client_ip)
+
         try:
-            logger.info("Re-extracting revised packet with Gemini for token %s", token)
+            logger.info("Re-extracting revised packet with Gemini for session %s", session_key)
             extracted = extract_shipment_packet(
                 po_bytes=po_bytes if len(po_bytes) > 100 else None,
                 inv_bytes=new_inv_bytes if len(new_inv_bytes) > 0 else None,
@@ -593,7 +740,7 @@ async def re_audit(
             if not packing_list_file and existing_audit.packet.packing_list:
                 updated_packet.packing_list = existing_audit.packet.packing_list
         except Exception as exc:
-            logger.exception("Re-extraction with Gemini failed for token %s: %s", token, exc)
+            logger.exception("Re-extraction with Gemini failed for session %s: %s", session_key, exc)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Unable to extract customs data from revised documents: {str(exc)}",
@@ -608,14 +755,14 @@ async def re_audit(
         packet=updated_packet,
         findings=findings,
         passed_checks=passed_checks,
-        session_token=token,
+        session_token=session_key,
         revision_number=new_revision_number,
     )
 
     # Update session, preserve prior resolutions, and increment revision
     try:
         updated_session = session_store.update_session_reaudit(
-            token=token,
+            token=session_key,
             new_audit=new_audit,
             new_files={"inv": new_inv_bytes, "pl": new_pl_bytes},
         )
@@ -641,21 +788,30 @@ async def patch_discrepancy(
     discrepancy_id: str,
     req: PatchResolutionRequest,
     owner_id: str = Depends(get_current_owner_id),
+    x_workspace_id: Optional[str] = Header(default=None, alias="X-Workspace-Id"),
 ) -> AuditResponse:
     if not isinstance(owner_id, str):
         owner_id = "sandbox_default"
 
-    actual_owner = session_store.get_owner(token)
+    resolved_session = session_store.get_session(token) or session_store.get_session_by_supplier_token(token)
+    target_token = resolved_session.session_token if resolved_session else token
+
+    actual_owner = session_store.get_owner(target_token)
     if req.actor_role == "BUYER_WORKBENCH":
         if actual_owner and actual_owner.startswith("user_") and owner_id != actual_owner:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Unauthorized: Buyer credentials required to approve exceptions on this shipment.",
             )
+        if x_workspace_id and actual_owner and actual_owner != owner_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Unauthorized: Workspace mismatch.",
+            )
 
     try:
         updated_session = session_store.resolve_discrepancy(
-            token=token,
+            token=target_token,
             discrepancy_id=discrepancy_id,
             patch_data=req,
         )
@@ -671,7 +827,9 @@ async def patch_discrepancy(
             detail=str(exc),
         ) from exc
     except ValueError as exc:
+        msg = str(exc)
+        code = status.HTTP_404_NOT_FOUND if "not found" in msg.lower() else status.HTTP_400_BAD_REQUEST
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
+            status_code=code,
+            detail=msg,
         ) from exc
