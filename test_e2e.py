@@ -48,6 +48,7 @@ async def run_direct_tests():
     assert len(audit_res.passed) > 0, "Missing passed"
     
     token = audit_res.session_token
+    supplier_tok = audit_res.supplier_token
     print(f"   Audit response verified! Token: {token}")
     print(f"   Items (UI): {len(audit_res.items)}, Passed (UI): {len(audit_res.passed)}")
     print(f"   Summary status: {audit_res.summary.status}")
@@ -61,8 +62,8 @@ async def run_direct_tests():
     assert first_item.body
     assert first_item.fix
 
-    print(f"\n2. Testing get_session(token='{token}')...")
-    session_res = await get_session(token=token)
+    print(f"\n2. Testing get_session(token='{supplier_tok}')...")
+    session_res = await get_session(token=supplier_tok)
     assert session_res.session_token == token
     assert session_res.summary.status == audit_res.summary.status
     print("   Session retrieved successfully and matches audit response.")
@@ -91,7 +92,7 @@ async def run_direct_tests():
     new_pl = UploadFile(filename="sample_revised.pdf", file=io.BytesIO(dummy_bytes))
 
     reaudit_res = await re_audit(
-        token=token,
+        token=supplier_tok,
         invoice_file=new_inv,
         packing_list_file=new_pl,
         mock=False
@@ -101,14 +102,14 @@ async def run_direct_tests():
     assert len(reaudit_res.auto_resolved_in_latest_rev) > 0, "Expected auto_resolved_in_latest_rev to be populated"
     cleared_items = [it for it in reaudit_res.items if it.resolution_state == "CLEARED_BY_REVISION"]
     assert len(cleared_items) > 0, "Expected auto-resolved items in reaudit_res.items"
-    assert "Cleared by Supplier Upload (Rev v2)" in cleared_items[0].resolution_reason_chip
+    assert "Reconciled by Supplier Upload (Rev v2)" in cleared_items[0].resolution_reason_chip
     assert "Fixed in Rev v2" in cleared_items[0].resolution_note
     print(f"   Re-audit completed: rev={reaudit_res.revision_number}, status={reaudit_res.summary.status}")
     print(f"   Auto-resolved diff items in Rev v2: {reaudit_res.auto_resolved_in_latest_rev}")
     print(f"   Cleared item sample note: {cleared_items[0].resolution_note}")
     print(f"   Unresolved discrepancies reduced to: {reaudit_res.summary.unresolved_count}")
 
-    # 4b. Test re_audit guardrail when shipment is 100% cleared
+    # 4b. Test re_audit guardrail when shipment is 100% reconciled
     remaining_item = next(it for it in reaudit_res.items if it.resolution_state in ("UNRESOLVED", "REVISION_REQUESTED"))
     await patch_discrepancy(
         token=token,
@@ -124,13 +125,13 @@ async def run_direct_tests():
     guardrail_triggered = False
     try:
         await re_audit(
-            token=token,
+            token=supplier_tok,
             invoice_file=UploadFile(filename="late_attempt.pdf", file=io.BytesIO(b"%PDF")),
             packing_list_file=UploadFile(filename="late_attempt.pdf", file=io.BytesIO(b"%PDF")),
             mock=False
         )
     except HTTPException as exc:
-        if exc.status_code == 400 and "already cleared and locked" in str(exc.detail):
+        if exc.status_code == 400 and "already reconciled and locked" in str(exc.detail):
             guardrail_triggered = True
     assert guardrail_triggered, "Expected re_audit to raise HTTP 400 when shipment is already cleared and locked"
     print("   Guardrail verified: re-audit on cleared/locked packet rejected with HTTP 400!")
