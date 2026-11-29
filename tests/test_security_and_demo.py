@@ -242,6 +242,11 @@ def test_p1_1_supplier_token_stored_hashed_and_get_has_no_side_effects(
     after_dump = session_store._sessions[stored.session_token].model_dump(mode="json")
     assert before_dump == after_dump
 
+    # /api/health exposes boolean rate-limit store flag without secrets
+    health_res = client.get("/api/health")
+    assert health_res.status_code == 200
+    assert isinstance(health_res.json().get("upstash_redis_configured"), bool)
+
     # Passing the hash itself to /api/links/{hash} must return 404
     assert client.get(f"/api/links/{raw_stored.supplier_token_hash}").status_code == 404
 

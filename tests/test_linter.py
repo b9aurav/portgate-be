@@ -255,8 +255,8 @@ def test_unit_price_variance(clean_packet: ShipmentPacket):
 # ---------------------------------------------------------------------------
 # 4. Compliance Advisories (COMPLIANCE_ADVISORY)
 # ---------------------------------------------------------------------------
-def test_hs_6digit_root_mismatch(clean_packet: ShipmentPacket):
-    """PO HTS 6-digit root ('6109.10') != Invoice HSN 6-digit root ('6205.20') triggers DISC-HS-*."""
+def test_hs_6digit_root_mismatch(clean_packet: ShipmentPacket, monkeypatch: pytest.MonkeyPatch):
+    """PO HTS 6-digit root ('6109.10') != Invoice HSN 6-digit root ('6205.20') creates advisory DISC-HS-* without blocking Docs Reconciled."""
     packet = copy.deepcopy(clean_packet)
     assert packet.buyer_po is not None
     packet.buyer_po.line_items[0].hts_code = "6109.10.0012"  # root: 610910
@@ -265,14 +265,32 @@ def test_hs_6digit_root_mismatch(clean_packet: ShipmentPacket):
     findings, _ = run_deterministic_lint(packet)
     hs_disc = next((f for f in findings if f.id == "DISC-HS-1"), None)
 
-    assert hs_disc is not None, "DISC-HS-1 must be triggered"
+    assert hs_disc is not None, "DISC-HS-1 must be emitted"
     assert hs_disc.rule_id == "RULE-C01-WCO-HS6-DIVERGENCE"
     assert hs_disc.category == "COMPLIANCE_ADVISORY"
-    assert hs_disc.severity == "WARNING"
+    assert hs_disc.severity == "ADVISORY"
+    assert hs_disc.sev == "adv"
+    assert "treat this as informational and confirm with your broker" in (hs_disc.impact or "").lower()
     assert "610910" in hs_disc.title
     assert "620520" in hs_disc.title
 
+    # Advisory-only packet must NOT block Docs Reconciled (VERIFIED_CLEAN)
+    audit = run_deterministic_audit(packet)
+    assert audit.summary.unresolved_count == 0
+    assert audit.summary.status == "VERIFIED_CLEAN"
+    assert audit.summary.critical_count == 0
+    assert audit.summary.compliance_advisories == 1
+
+    # Config constant override works without changing code elsewhere
+    monkeypatch.setenv("HS_ROOT_MISMATCH_SEVERITY", "critical")
+    crit_audit = run_deterministic_audit(packet)
+    crit_hs = next(f for f in crit_audit.discrepancies if f.id == "DISC-HS-1")
+    assert crit_hs.severity == "CRITICAL"
+    assert crit_audit.summary.unresolved_count == 1
+    assert crit_audit.summary.status == "ACTION_REQUIRED"
+
     # Matching roots should pass
+    monkeypatch.delenv("HS_ROOT_MISMATCH_SEVERITY", raising=False)
     packet.commercial_invoice.line_items[0].hsn_code = "6109.10.99"
     findings_matched, _ = run_deterministic_lint(packet)
     assert not any(f.id.startswith("DISC-HS") for f in findings_matched)
@@ -378,7 +396,7 @@ def test_dirty_packet_v1_contains_all_discrepancy_classes(dirty_packet_v1: Shipm
     assert audit.summary.deterministic_conflicts == 6
     assert audit.summary.commercial_variances == 2
     assert audit.summary.compliance_advisories == 1
-    assert audit.summary.unresolved_count == 9
+    assert audit.summary.unresolved_count == 8
 
 
 def test_corrected_packet_v2_has_only_one_commercial_variance(corrected_packet_v2: ShipmentPacket):
@@ -422,7 +440,7 @@ def test_incoterm_valuation_mismatch(clean_packet: ShipmentPacket):
     assert incoterm_disc.severity == "WARNING"
     assert "FOB" in incoterm_disc.source_val_a
     assert "CIF" in incoterm_disc.source_val_b
-    assert "19 USC 1401a" in incoterm_disc.description
+    assert "freight and insurance" in incoterm_disc.description
 
 
 def test_incoterm_matching_passes(clean_packet: ShipmentPacket):
@@ -438,18 +456,18 @@ def test_incoterm_matching_passes(clean_packet: ShipmentPacket):
 
 
 def test_vague_cargo_description_rejected(clean_packet: ShipmentPacket):
-    """Generic description ('apparel' or short description) triggers DISC-DESC-VAGUE-* as an ACE manifest proxy check."""
+    """Generic description ('apparel' or short description) emits DISC-DESC-VAGUE-* advisory."""
     packet = copy.deepcopy(clean_packet)
     packet.commercial_invoice.line_items[0].description = "apparel"
 
     findings, _ = run_deterministic_lint(packet)
     vague_disc = next((f for f in findings if f.id == "DISC-DESC-VAGUE-1"), None)
 
-    assert vague_disc is not None, "DISC-DESC-VAGUE-1 must be triggered for generic cargo description"
+    assert vague_disc is not None, "DISC-DESC-VAGUE-1 must be emitted for generic cargo description"
     assert vague_disc.rule_id == "RULE-C03-CBP-VAGUE-CARGO-DESC"
     assert vague_disc.category == "COMPLIANCE_ADVISORY"
     assert vague_disc.severity == "WARNING"
-    assert "ACE Cargo Manifest" in vague_disc.description
+    assert "manifest screening" in vague_disc.description
     assert "2025-09-ACE" in vague_disc.source_doc_b
 
 
