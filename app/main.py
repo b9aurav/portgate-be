@@ -31,7 +31,7 @@ logger = logging.getLogger("portgate")
 # ---------------------------------------------------------------------------
 app = FastAPI(
     title="PortGate",
-    summary="Pre-Shipment 3-Way Customs Compliance Engine — India→US Corridor",
+    summary="Pre-Shipment 3-Way Document Check Engine — Overseas Suppliers",
     version="2.0.0",
     docs_url="/docs",
     redoc_url="/redoc",
