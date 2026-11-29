@@ -261,6 +261,7 @@ async def health():
         "gemini_model": config.GEMINI_MODEL,
         "api_key_configured": bool(config.GOOGLE_API_KEY),
         "upstash_redis_configured": bool(up_url and up_tok),
+        "cleanup_scheduled": config.is_cleanup_scheduled(),
         "active_sessions": len(session_store.raw_sessions),
         "uploads_enabled": config.is_demo_uploads_enabled(),
         "max_file_bytes": config.get_max_file_bytes(),
@@ -573,11 +574,12 @@ async def audit(
     )
 
     # Store in session store scoped to owner_id with deduplication
+    # Discard raw buyer PO PDF bytes after initial extraction; re-audits use structured locked_po.
     stored_audit = session_store.create_or_replace_session(
         audit=audit_response,
         owner_id=owner_id,
         files={
-            "po": po_bytes,
+            "po": b"",
             "inv": inv_bytes,
             "pl": pl_bytes,
             "mock": mock,
@@ -687,7 +689,6 @@ async def re_audit(
         )
 
     stored_files = session_store.get_session_files(session_key)
-    po_bytes = stored_files.get("po", b"")
     tolerance_pct = stored_files.get("tolerance_pct", 5.0)
 
     # Read & strictly validate uploaded file bytes
@@ -734,7 +735,7 @@ async def re_audit(
         try:
             logger.info("Re-extracting revised packet with Gemini for session %s", session_key)
             extracted = extract_shipment_packet(
-                po_bytes=po_bytes if len(po_bytes) > 100 else None,
+                po_bytes=None,
                 inv_bytes=new_inv_bytes if len(new_inv_bytes) > 0 else None,
                 pl_bytes=new_pl_bytes if len(new_pl_bytes) > 0 else None,
                 locked_po=existing_audit.packet.buyer_po,
