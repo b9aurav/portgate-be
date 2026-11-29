@@ -9,7 +9,7 @@ FindingCategory = Literal[
     "COMPLIANCE_ADVISORY",     # Conditional regulatory or classification check (e.g., HSN/HTS root or LUT route)
 ]
 
-SeverityLevel = Literal["CRITICAL", "WARNING", "INFO"]
+SeverityLevel = Literal["CRITICAL", "WARNING", "ADVISORY", "INFO"]
 
 ResolutionState = Literal[
     "UNRESOLVED",

@@ -89,6 +89,19 @@ def get_upstash_redis_config() -> tuple[str, str]:
     return url, token
 
 
+# Single config constant for 6-digit HS/HTS root mismatch rule severity ('advisory' | 'warning' | 'critical')
+HS_ROOT_MISMATCH_SEVERITY: str = os.getenv("HS_ROOT_MISMATCH_SEVERITY", "advisory").strip().lower()
+
+
+def get_hs_root_mismatch_severity() -> str:
+    raw = (os.getenv("HS_ROOT_MISMATCH_SEVERITY") or HS_ROOT_MISMATCH_SEVERITY or "advisory").strip().lower()
+    if raw == "critical":
+        return "CRITICAL"
+    if raw == "warning":
+        return "WARNING"
+    return "ADVISORY"
+
+
 # ---------------------------------------------------------------------------
 # Supabase Persistence Configuration
 # ---------------------------------------------------------------------------

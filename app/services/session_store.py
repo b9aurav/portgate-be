@@ -133,15 +133,22 @@ def derive_audit_status(
 ) -> Tuple[int, str]:
     """
     Unified Single Source of Truth for queue and session status computation.
-    Evaluates active unresolved items and extraction check fields:
+    Evaluates active unresolved blocking items and extraction check fields:
     - ACTION_REQUIRED: Critical conflicts present or extraction fields need review (fail closed).
     - AWAITING_SUPPLIER_REVISION: At least one item was rejected/flagged for supplier revision.
-    - BUYER_REVIEW: No deterministic conflicts; only commercial variances or advisories need buyer triage.
-    - CLEARED_WITH_EXCEPTIONS: All discrepancies resolved/signed off with authorized waivers.
-    - VERIFIED_CLEAN: 0 discrepancies found and all required extraction fields verified.
+    - BUYER_REVIEW: No deterministic conflicts; only commercial variances or non-advisory warnings need buyer triage.
+    - CLEARED_WITH_EXCEPTIONS: All blocking discrepancies resolved/signed off with authorized waivers.
+    - VERIFIED_CLEAN: 0 blocking discrepancies (advisories may remain informational without blocking Docs Reconciled).
     """
+    non_advisory_items = [
+        d
+        for d in discrepancies
+        if getattr(d, "severity", "") != "ADVISORY" and getattr(d, "sev", "") != "adv"
+    ]
     unresolved_items = [
-        d for d in discrepancies if getattr(d, "resolution_state", "UNRESOLVED") in ("UNRESOLVED", "REVISION_REQUESTED")
+        d
+        for d in non_advisory_items
+        if getattr(d, "resolution_state", "UNRESOLVED") in ("UNRESOLVED", "REVISION_REQUESTED")
     ]
     unresolved_count = len(unresolved_items)
     det_count = sum(1 for d in unresolved_items if getattr(d, "category", "") == "DETERMINISTIC_CONFLICT")
@@ -152,8 +159,8 @@ def derive_audit_status(
         return unresolved_count, "ACTION_REQUIRED"
 
     if unresolved_count == 0:
-        status_str = "CLEARED_WITH_EXCEPTIONS" if discrepancies else "VERIFIED_CLEAN"
-    elif any(getattr(d, "resolution_state", "") == "REVISION_REQUESTED" for d in discrepancies):
+        status_str = "CLEARED_WITH_EXCEPTIONS" if non_advisory_items else "VERIFIED_CLEAN"
+    elif any(getattr(d, "resolution_state", "") == "REVISION_REQUESTED" for d in non_advisory_items):
         status_str = "AWAITING_SUPPLIER_REVISION"
     elif det_count == 0 and (com_count > 0 or adv_count > 0):
         status_str = "BUYER_REVIEW"

@@ -248,12 +248,14 @@ async def _read_upload(upload: UploadFile, label: str) -> bytes:
     tags=["ops"],
 )
 async def health():
+    up_url, up_tok = config.get_upstash_redis_config()
     return {
         "status": "ok",
         "service": "portgate",
         "version": "2.0.0",
         "gemini_model": config.GEMINI_MODEL,
         "api_key_configured": bool(config.GOOGLE_API_KEY),
+        "upstash_redis_configured": bool(up_url and up_tok),
         "active_sessions": len(session_store.raw_sessions),
         "uploads_enabled": config.is_demo_uploads_enabled(),
         "max_file_bytes": config.get_max_file_bytes(),

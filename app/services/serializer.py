@@ -233,8 +233,11 @@ def build_audit_response(
     deterministic_count = sum(1 for f in findings if f.category == "DETERMINISTIC_CONFLICT")
     variance_count = sum(1 for f in findings if f.category == "COMMERCIAL_VARIANCE")
     advisory_count = sum(1 for f in findings if f.category == "COMPLIANCE_ADVISORY")
+    non_advisory_findings = [
+        f for f in findings if getattr(f, "severity", "") != "ADVISORY" and getattr(f, "sev", "") != "adv"
+    ]
     unresolved_count = sum(
-        1 for f in findings if f.resolution_state in ("UNRESOLVED", "REVISION_REQUESTED")
+        1 for f in non_advisory_findings if f.resolution_state in ("UNRESOLVED", "REVISION_REQUESTED")
     )
     crit_count = sum(1 for f in findings if f.severity == "CRITICAL")
     warn_count = sum(1 for f in findings if f.severity == "WARNING")
@@ -243,9 +246,9 @@ def build_audit_response(
 
     status = "VERIFIED_CLEAN"
     if unresolved_count > 0 or len(low_confidence_fields) > 0:
-        # Fail closed: any unresolved finding or needs-review extraction field blocks Docs Reconciled
+        # Fail closed: any unresolved blocking finding or needs-review extraction field blocks Docs Reconciled
         status = "ACTION_REQUIRED"
-    elif len(findings) > 0:
+    elif len(non_advisory_findings) > 0:
         status = "CLEARED_WITH_EXCEPTIONS"
 
     summary = AuditSummary(

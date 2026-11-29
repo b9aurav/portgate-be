@@ -25,6 +25,7 @@ from __future__ import annotations
 import re
 from typing import List, Tuple
 
+from app import config
 from app.schemas.api import AuditResponse, DiscrepancyItem
 from app.schemas.domain import ShipmentPacket
 
@@ -169,9 +170,9 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
     )
     if missing_required:
         desc_missing = (
-            "Mandatory customs declaration missing or zero. Commercial invoice and packing list "
-            "must declare positive total cartons, net weight, gross weight, and line items. "
-            "Packet fails closed to prevent customs seizure."
+            "Required cargo declaration fields are missing or zero. Commercial invoice and packing list "
+            "should declare positive total cartons, net weight, gross weight, and line items "
+            "before broker handoff."
         )
         findings.append(
             DiscrepancyItem(
@@ -180,10 +181,10 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 category="DETERMINISTIC_CONFLICT",
                 severity="CRITICAL",
                 sev="crit",
-                title="Missing Mandatory Weight or Carton Declaration",
+                title="Missing Weight or Carton Declaration",
                 description=desc_missing,
                 body=desc_missing,
-                impact="Immediate customs entry filing failure; packet fails closed under 19 CFR regulations.",
+                impact="Missing weight or carton fields can prevent downstream entry preparation and cause document rework or delays.",
                 fix="Supplier must declare positive total cartons, gross/net weights, and complete item lines.",
                 source_doc_a="Commercial Invoice",
                 source_field_a="total_cartons_declared / weights",
@@ -210,7 +211,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
             desc_sum = (
                 f"Commercial Invoice header declares ${inv.total_invoice_value_usd:,.2f}, "
                 f"but sum of line items equals ${inv_lines_sum:,.2f} (variance of ${diff_sum:,.2f}). "
-                "Extended line items must reconcile with header total."
+                "Extended line items should reconcile with the invoice header total."
             )
             findings.append(
                 DiscrepancyItem(
@@ -222,7 +223,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     title="Commercial Invoice Header Total vs. Line Sum Mismatch",
                     description=desc_sum,
                     body=desc_sum,
-                    impact="CBP Form 7501 entry rejection for header total value mismatch vs. line item aggregate.",
+                    impact="Header total vs. line-sum mismatches can cause broker rework, customs valuation questions, or processing delays.",
                     fix="Regenerate invoice in ERP to ensure line item totals sum exactly to invoice header total.",
                     source_doc_a="Invoice Line Items Sum",
                     source_field_a="sum(line_items.total_usd)",
@@ -250,7 +251,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
         desc = (
             f"Commercial Invoice declares {inv.total_cartons_declared} cartons, "
             f"but Packing List totals {pl.total_cartons} cartons ({diff} carton variance). "
-            "Both documents must agree before shipping bill and customs manifest generation."
+            "Both documents should align before shipping documents and entry summaries are prepared."
         )
         findings.append(
             DiscrepancyItem(
@@ -262,7 +263,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 title="Carton Count Mismatch (Invoice vs. Packing List)",
                 description=desc,
                 body=desc,
-                impact="Mismatched carton counts trigger mandatory physical container exams and customs holds.",
+                impact="Mismatched carton counts can cause delays, document rework or an exam request.",
                 fix="Regenerate invoice or packing list in exporter ERP so total carton count is identical.",
                 source_doc_a="Commercial Invoice",
                 source_field_a="total_cartons_declared",
@@ -316,7 +317,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 title=title,
                 description=desc,
                 body=desc,
-                impact="Immediate ICEGATE and CBP automated manifest rejection due to physical impossibility.",
+                impact="Net weight above gross weight is physically impossible and usually signals a data-entry error. It can cause rework or delays.",
                 fix=fix,
                 source_doc_a="Packing List",
                 source_field_a=f"Line #{line_num} Net Weight",
@@ -356,7 +357,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 title=title,
                 description=desc,
                 body=desc,
-                impact="Immediate ICEGATE and CBP automated manifest rejection due to physical impossibility.",
+                impact="Net weight above gross weight is physically impossible and usually signals a data-entry error. It can cause rework or delays.",
                 fix=fix,
                 source_doc_a=doc_name,
                 source_field_a="total_net_weight_kg",
@@ -390,7 +391,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 title="Gross Weight Disagreement Across Invoice & Packing List",
                 description=desc,
                 body=desc,
-                impact="Carrier bill of lading weight disagreement causing VGM discrepancy fines.",
+                impact="Disagreements in gross weight across documents can cause carrier bill-of-lading rework, VGM questions, or delays.",
                 fix="Align invoice weight statement table with final packing list scale gross weight.",
                 source_doc_a="Commercial Invoice",
                 source_field_a="total_gross_weight_kg",
@@ -426,7 +427,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                         title=f"Line #{inv_item.line_no}: UOM Conflict ({inv_item.uom} vs. {pl_item.uom})",
                         description=desc,
                         body=desc,
-                        impact="Unit of measure conflict causes tariff quantity re-assessment and customs delays.",
+                        impact="Unit of measure conflicts can cause quantity reconciliation errors, document rework, or delays.",
                         fix="Standardize billing unit of measure between invoice and packing list.",
                         source_doc_a="Commercial Invoice",
                         source_field_a=f"line_items[{idx}].uom",
@@ -450,7 +451,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
             desc = (
                 f"Commercial Invoice line #{inv_item.line_no} printed amount is ${inv_item.total_usd:,.2f}, "
                 f"but calculated total ({inv_item.quantity:g} × ${inv_item.unit_price_usd:.2f}) equals ${calc_total:,.2f}. "
-                "All line item arithmetic must verify before customs entry filing."
+                "Line-item arithmetic should reconcile before broker handoff."
             )
             findings.append(
                 DiscrepancyItem(
@@ -462,7 +463,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     title=f"Line #{inv_item.line_no}: Arithmetic Discrepancy (${calc_total:.2f} calc vs ${inv_item.total_usd:.2f} printed)",
                     description=desc,
                     body=desc,
-                    impact="CBP Form 7501 entry reject for commercial value mismatch; potential penalty under 19 U.S.C. §1592.",
+                    impact="Commercial value arithmetic errors can cause entry rework, valuation questions, or processing delays.",
                     fix="Regenerate invoice in Tally ERP with correct extended line total math.",
                     source_doc_a="Calculated Total (Qty × Rate)",
                     source_field_a=f"line_items[{idx}].total_usd_calculated",
@@ -492,7 +493,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
             desc_po_mismatch = (
                 f"Commercial Invoice declares Buyer PO reference '{po_ref}', "
                 f"which does not match the authoritative locked Purchase Order '{locked_po_no}'. "
-                "Under 19 CFR § 141.86, customs entry documentation must accurately reference the governing commercial contract."
+                "Commercial invoices typically need to reference the governing purchase order."
             )
             findings.append(
                 DiscrepancyItem(
@@ -504,7 +505,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     title=f"Wrong Shipment Document: Invoice References PO '{po_ref}' Instead of Locked PO '{locked_po_no}'",
                     description=desc_po_mismatch,
                     body=desc_po_mismatch,
-                    impact="Immediate CBP entry rejection under 19 CFR § 141.86. Invoice is billed against an alien PO contract.",
+                    impact="Invoicing against a different PO reference can halt reconciliation and cause shipment or entry delays.",
                     fix=f"Upload commercial invoice referencing locked Purchase Order '{locked_po_no}'.",
                     source_doc_a="Buyer PO",
                     source_field_a="po_number",
@@ -532,7 +533,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 desc_sup_mismatch = (
                     f"Commercial Invoice is issued by '{inv_exporter}', "
                     f"which does not match the authorized contracting vendor '{po_supplier}' on the locked Buyer PO. "
-                    "Customs valuation and CBP Manufacturer Identification (MID) require the invoice exporter to match the authorized supplier."
+                    "Exporter identity on the invoice usually needs to match the authorized supplier or an approved manufacturer for buyer and broker review."
                 )
                 findings.append(
                     DiscrepancyItem(
@@ -544,7 +545,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                         title="Exporter Identity Mismatch Against Locked Buyer PO",
                         description=desc_sup_mismatch,
                         body=desc_sup_mismatch,
-                        impact="Severe CBP MID and corporate identity mismatch. Cargo manifests cannot clear under an alien corporate identity.",
+                        impact="Supplier identity mismatches can prevent document reconciliation and may require confirmation before entry preparation.",
                         fix=f"Ensure Commercial Invoice is issued by contracted supplier '{po_supplier}'.",
                         source_doc_a="Buyer PO",
                         source_field_a="supplier_name",
@@ -569,7 +570,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 desc_unexp = (
                     f"Commercial Invoice line #{inv_item.line_no} ('{inv_item.description}', HSN {inv_item.hsn_code}) "
                     f"cannot be matched to any authorized line item on locked Buyer PO '{po.po_number}'. "
-                    "All billed items on Commercial Invoice must correspond to items authorized on the governing commercial contract."
+                    "Billed items on the Commercial Invoice typically need to match items authorized on the governing Buyer PO."
                 )
                 findings.append(
                     DiscrepancyItem(
@@ -581,7 +582,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                         title=f"Line #{inv_item.line_no}: Unordered Item Not Present on Locked Buyer PO",
                         description=desc_unexp,
                         body=desc_unexp,
-                        impact="Immediate CBP Form 7501 entry hold; uncontracted commodity subject to border inspection.",
+                        impact="Unordered line items may require buyer verification or an amended PO before shipment or entry preparation.",
                         fix=f"Remove unordered commodity '{inv_item.description[:30]}' from invoice or issue Buyer PO amendment.",
                         source_doc_a="Buyer PO",
                         source_field_a="line_items",
@@ -608,9 +609,14 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 sign = "+" if total_impact >= 0 else "-"
                 impact_str = f"{sign}${abs(total_impact):,.2f}"
                 desc = (
-                    f"Tally Invoice bills ${inv_item.unit_price_usd:.2f}/{inv_item.uom} vs. "
+                    f"Commercial Invoice bills ${inv_item.unit_price_usd:.2f}/{inv_item.uom} vs. "
                     f"Buyer PO ${po_item.unit_price_usd:.2f}/{po_item.uom} ({pct_diff:+.1f}%). "
-                    "Buyer must authorize commercial overage or request invoice correction."
+                    "Buyer review can clarify whether to accept the variance or request an invoice correction."
+                )
+                price_impact = (
+                    "An invoice price above the agreed PO price may need correction or a buyer decision before payment or entry."
+                    if price_diff > 0
+                    else f"Invoice price is below the agreed PO price ({impact_str} USD across {inv_item.quantity:g} {inv_item.uom}) and may need buyer confirmation."
                 )
                 findings.append(
                     DiscrepancyItem(
@@ -622,7 +628,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                         title=f"Line #{inv_item.line_no}: Unit Price Variance vs. Buyer PO ({pct_diff:+.1f}%)",
                         description=desc,
                         body=desc,
-                        impact=f"Commercial variance: {impact_str} USD across {inv_item.quantity:g} {inv_item.uom}.",
+                        impact=price_impact,
                         fix="If revised price was agreed: Accept Variance & attach PO Amendment. Otherwise request corrected invoice at PO rate.",
                         source_doc_a="Buyer PO",
                         source_field_a=f"line_items[{idx}].unit_price_usd",
@@ -659,7 +665,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                             title=f"Line #{inv_item.line_no}: Quantity Variance ({qty_diff_pct:+.1f}%) Exceeds ±{po.quantity_tolerance_pct:g}% PO Tolerance",
                             description=desc,
                             body=desc,
-                            impact="Split shipment overage beyond agreed order quantity.",
+                            impact="Quantity variance outside the configured PO tolerance may need buyer review or an updated invoice.",
                             fix="Approve as authorized split shipment variance or request supplier re-issue at permitted balance.",
                             source_doc_a="Buyer PO",
                             source_field_a=f"line_items[{idx}].quantity",
@@ -681,27 +687,36 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
             # TIER 3: COMPLIANCE ADVISORIES (HSN/HTS Root & Indian Export GST Route)
             # =========================================================================
 
-            # 8. RULE-C01-WCO-HS6-DIVERGENCE (WARNING)
+            # 8. RULE-C01-WCO-HS6-DIVERGENCE (default ADVISORY via HS_ROOT_MISMATCH_SEVERITY)
             inv_hsn_root = _clean_digits(inv_item.hsn_code)[:6]
             po_hts_root = _clean_digits(po_item.hts_code)[:6]
             if inv_hsn_root and po_hts_root and inv_hsn_root != po_hts_root:
+                hs_severity = config.get_hs_root_mismatch_severity()
+                hs_sev = (
+                    "crit"
+                    if hs_severity == "CRITICAL"
+                    else ("warn" if hs_severity == "WARNING" else "adv")
+                )
+                hs_impact = (
+                    "Invoice and PO tariff roots differ. Many importers' brokers assign the final HTS "
+                    "at entry from their own parts list, so treat this as informational and confirm with your broker."
+                )
                 desc = (
-                    f"Supplier Tally HSN ({inv_item.hsn_code}) and Buyer PO reference HTS ({po_item.hts_code}) "
-                    f"differ at the international 6-digit WCO subheading level ({inv_hsn_root} vs {po_hts_root}). "
-                    "Note: Buyer PO HTS is a commercial reference only—confirm binding US classification with licensed customs broker."
+                    f"Commercial Invoice HSN ({inv_item.hsn_code}) and Buyer PO HTS ({po_item.hts_code}) "
+                    f"differ at the 6-digit root ({inv_hsn_root} vs {po_hts_root}). {hs_impact}"
                 )
                 findings.append(
                     DiscrepancyItem(
                         id=f"DISC-HS-{inv_item.line_no}",
                         rule_id="RULE-C01-WCO-HS6-DIVERGENCE",
                         category="COMPLIANCE_ADVISORY",
-                        severity="WARNING",
-                        sev="warn",
+                        severity=hs_severity,
+                        sev=hs_sev,
                         title=f"Line #{inv_item.line_no}: 6-Digit HS Root Divergence (Invoice {inv_hsn_root} vs. PO {po_hts_root})",
                         description=desc,
                         body=desc,
-                        impact="Potential duty rate differential or customs entry reclassification by CBP.",
-                        fix="Escalate to licensed US customs broker to verify proper classification.",
+                        impact=hs_impact,
+                        fix="Treat as informational and confirm the final HTS classification with your licensed US Customs Broker.",
                         source_doc_a="Buyer PO (Commercial Ref)",
                         source_field_a=f"line_items[{idx}].hts_code",
                         source_val_a=po_item.hts_code,
@@ -712,8 +727,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                         cells=[f"po-hts{inv_item.line_no}", f"inv-hsn{inv_item.line_no}"],
                         locs=[["inv", "Commercial Invoice"], ["po", "Buyer PO"]],
                         recommended_actions=[
-                            "Escalate to Licensed US Customs Broker to confirm binding 10-digit HTSUS",
-                            "Request Supplier HSN review if woven vs. knit chapter was misselected in Tally",
+                            "Treat as informational and confirm final HTS classification with your licensed US Customs Broker",
                         ],
                     )
                 )
@@ -727,9 +741,8 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
         if po_inco_code and inv_inco_code and po_inco_code != inv_inco_code:
             desc_inco = (
                 f"Buyer PO specifies {po_inco_code} while Commercial Invoice declares {inv_inco_code}. "
-                "Under 19 USC 1401a, US Transaction Value excludes international freight and insurance "
-                "(CIF/CFR invoices require itemized freight/insurance deductions at entry). "
-                "Confirm whether Incoterm change was commercially authorized."
+                "Incoterms affect how freight and insurance are separated on commercial invoices and entry worksheets. "
+                "Confirm whether the Incoterm change was commercially agreed."
             )
             findings.append(
                 DiscrepancyItem(
@@ -741,7 +754,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     title="Incoterm Valuation Conflict (PO vs. Commercial Invoice)",
                     description=desc_inco,
                     body=desc_inco,
-                    impact="US CBP transaction valuation audit risk under 19 USC 1401a for incorrect freight/insurance declaration.",
+                    impact="Incoterm differences between the PO and invoice can affect customs valuation calculations and may require broker review.",
                     fix="Reconcile delivery terms: regenerate Commercial Invoice to match contract PO term, or execute an authorized PO Amendment.",
                     source_doc_a="Buyer PO",
                     source_field_a="incoterms",
@@ -765,7 +778,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
         if po_curr and inv_curr and po_curr != inv_curr:
             desc_curr = (
                 f"Currency mismatch detected: Buyer PO specifies {po_curr} while Commercial Invoice declares {inv_curr}. "
-                "Discrepant currency terms cause valuation reconciliation errors under 19 CFR 152.103 and CBP Form 7501 exchange rate disputes."
+                "Differing currencies can cause valuation and exchange-rate discrepancies during entry review."
             )
             findings.append(
                 DiscrepancyItem(
@@ -777,7 +790,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     title=f"Currency Mismatch ({po_curr} vs. {inv_curr})",
                     description=desc_curr,
                     body=desc_curr,
-                    impact="Potential valuation declaration penalties and exchange rate liquidation errors.",
+                    impact="Currency mismatches can cause valuation reconciliation errors and processing delays.",
                     fix=f"Reconcile invoicing currency to agree with contract PO currency ({po_curr}).",
                     source_doc_a="Buyer PO",
                     source_field_a="currency",
@@ -813,7 +826,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 locs=[["inv", "Commercial Invoice"]],
                 body=desc_lut,
                 impact="Indian export-tax reference missing for zero-rated LUT shipment; blocks reconciliation unless supplier updates the invoice or buyer records an explicit sign-off with a reason.",
-                fix="Supplier must print a valid FY LUT ARN on the Commercial Invoice header (or confirm IGST payment route).",
+                fix="Supplier can add a valid FY LUT ARN on the Commercial Invoice header (or confirm IGST payment route).",
                 title="Missing LUT Bond ARN for Zero-Rated Export (Supplier Fix Required)",
                 description=desc_lut,
                 source_doc_a="Commercial Invoice",
@@ -836,10 +849,9 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
         cleaned_desc = raw_desc.lower()
         if len(raw_desc) < 10 or cleaned_desc in CBP_VAGUE_DESCRIPTIONS:
             desc_vague = (
-                f"Commercial Invoice line #{inv_item.line_no} cargo description '{raw_desc}' is too generic. "
-                "Invoice description serves as the pre-shipment proxy for Bill of Lading / ACE Cargo Manifest screening. "
-                "Under CBP ACE Cargo Messaging rules (updated Sept 2025), generic commodity descriptions risk automated manifest rejection prior to vessel loading. "
-                "Specific product identity, construction, and material composition are required for 10-digit HTSUS confirmation."
+                f"Commercial Invoice line #{inv_item.line_no} cargo description '{raw_desc}' is generic. "
+                "Generic commodity descriptions can delay manifest screening and entry classification review. "
+                "Specific product identity, construction, and material composition help your broker confirm classification."
             )
             findings.append(
                 DiscrepancyItem(
@@ -848,15 +860,15 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     category="COMPLIANCE_ADVISORY",
                     severity="WARNING",
                     sev="warn",
-                    title=f"Line #{inv_item.line_no}: Vague CBP Commodity Description",
+                    title=f"Line #{inv_item.line_no}: Vague Commodity Description",
                     description=desc_vague,
                     body=desc_vague,
-                    impact="CBP ACE manifest rejection or mandatory physical container hold under 19 CFR 4.7a generic cargo rules.",
+                    impact="Generic cargo descriptions can cause manifest queries, document rework, or an exam request.",
                     fix="Amend cargo description on invoice to include specific material composition (e.g. '100% Combed Cotton Knitted T-Shirt').",
                     source_doc_a="Commercial Invoice",
                     source_field_a=f"line_items[{idx}].description",
                     source_val_a=raw_desc,
-                    source_doc_b=f"CBP ACE Cargo Manifest Rule ({CBP_VAGUE_DESCRIPTIONS_VERSION})",
+                    source_doc_b=f"Cargo Description Specificity Check ({CBP_VAGUE_DESCRIPTIONS_VERSION})",
                     source_field_b="acceptable_description_rule",
                     source_val_b="Requires specific product type + material",
                     highlight_cells=[f"inv-desc{inv_item.line_no}"],
