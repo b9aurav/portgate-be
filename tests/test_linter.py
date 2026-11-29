@@ -200,7 +200,7 @@ def test_split_shipment_quantity_tolerance_band(clean_packet: ShipmentPacket):
     findings, _ = run_deterministic_lint(packet)
     assert not any(f.id.startswith("DISC-QTY") for f in findings), "Within ±5% tolerance should not trigger DISC-QTY"
 
-    # 3. -59.0% variance (qty = 410): outside ±5% -> TRIGGER
+    # 3. -59.0% variance (qty = 410): outside ±5% -> TRIGGER as partial shipment wording
     packet.commercial_invoice.line_items[0].quantity = 410.0
     packet.commercial_invoice.line_items[0].total_usd = 4100.00
     findings, _ = run_deterministic_lint(packet)
@@ -209,14 +209,17 @@ def test_split_shipment_quantity_tolerance_band(clean_packet: ShipmentPacket):
     assert qty_disc.category == "COMMERCIAL_VARIANCE"
     assert qty_disc.severity == "WARNING"
     assert "-59.0%" in qty_disc.title
+    assert "Partial shipment: invoice covers 41% of the open PO balance (410 of 1,000 PCS" in qty_disc.title
+    assert "Confirm this is an intended partial or short shipment, or request a corrected invoice." in qty_disc.body
 
-    # 4. +6.0% variance (qty = 1060): outside ±5% -> TRIGGER
+    # 4. +6.0% variance (qty = 1060): outside ±5% -> TRIGGER (keeps over-shipment wording)
     packet.commercial_invoice.line_items[0].quantity = 1060.0
     packet.commercial_invoice.line_items[0].total_usd = 10600.00
     findings, _ = run_deterministic_lint(packet)
     qty_disc_over = next((f for f in findings if f.id == "DISC-QTY-1"), None)
     assert qty_disc_over is not None, "+6% variance must trigger DISC-QTY-1"
     assert "+6.0%" in qty_disc_over.title
+    assert "Exceeds ±5% PO Tolerance" in qty_disc_over.title
 
     # 5. Custom 10% tolerance test: -8% passes, -15% triggers
     packet.buyer_po.quantity_tolerance_pct = 10.0

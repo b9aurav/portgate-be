@@ -143,6 +143,79 @@ def _match_inv_line_to_po(inv_item: InvoiceLineItem, po_lines: List[POLineItem])
     return None
 
 
+def _fmt_qty(val: float) -> str:
+    """Formats quantities with thousands separators, omitting trailing '.0'."""
+    if float(val).is_integer():
+        return f"{val:,.0f}"
+    return f"{val:,.2f}".rstrip("0").rstrip(".")
+
+
+def _check_quantity_tolerance(
+    inv_item: InvoiceLineItem,
+    po_item: POLineItem,
+    tolerance_pct: float,
+    idx: int,
+) -> Optional[DiscrepancyItem]:
+    """Checks invoice vs. PO quantity variance against configured tolerance."""
+    if po_item.quantity <= 0:
+        return None
+    qty_diff_pct = ((inv_item.quantity - po_item.quantity) / po_item.quantity) * 100.0
+    if abs(qty_diff_pct) <= tolerance_pct:
+        return None
+
+    if inv_item.quantity < po_item.quantity:
+        coverage_pct = (inv_item.quantity / po_item.quantity) * 100.0
+        title = (
+            f"Line #{inv_item.line_no}: Partial shipment: invoice covers "
+            f"{coverage_pct:.0f}% of the open PO balance "
+            f"({_fmt_qty(inv_item.quantity)} of {_fmt_qty(po_item.quantity)} {inv_item.uom}, "
+            f"{qty_diff_pct:+.1f}%)"
+        )
+        desc = "Confirm this is an intended partial or short shipment, or request a corrected invoice."
+        impact = (
+            "Partial shipment against the open PO balance; buyer confirmation clarifies "
+            "whether remaining units will ship separately."
+        )
+        fix = "Confirm this is an intended partial or short shipment, or request a corrected invoice."
+    else:
+        title = (
+            f"Line #{inv_item.line_no}: Quantity Variance ({qty_diff_pct:+.1f}%) "
+            f"Exceeds ±{tolerance_pct:g}% PO Tolerance"
+        )
+        desc = (
+            f"Invoice quantity ({inv_item.quantity:g} {inv_item.uom}) deviates from "
+            f"PO quantity ({po_item.quantity:g} {po_item.uom}) beyond allowed ±{tolerance_pct:g}% tolerance."
+        )
+        impact = "Quantity variance outside the configured PO tolerance may need buyer review or an updated invoice."
+        fix = "Approve as authorized split shipment variance or request supplier re-issue at permitted balance."
+
+    return DiscrepancyItem(
+        id=f"DISC-QTY-{inv_item.line_no}",
+        rule_id="RULE-V02-PO-QTY-TOLERANCE",
+        category="COMMERCIAL_VARIANCE",
+        severity="WARNING",
+        sev="warn",
+        title=title,
+        description=desc,
+        body=desc,
+        impact=impact,
+        fix=fix,
+        source_doc_a="Buyer PO",
+        source_field_a=f"line_items[{idx}].quantity",
+        source_val_a=f"{po_item.quantity:g} {po_item.uom}",
+        source_doc_b="Commercial Invoice",
+        source_field_b=f"line_items[{idx}].quantity",
+        source_val_b=f"{inv_item.quantity:g} {inv_item.uom}",
+        highlight_cells=[f"po-open{inv_item.line_no}", f"inv-qty{inv_item.line_no}"],
+        cells=[f"po-open{inv_item.line_no}", f"inv-qty{inv_item.line_no}"],
+        locs=[["inv", "Commercial Invoice"], ["po", "Buyer PO"]],
+        recommended_actions=[
+            "Approve as authorized split/short shipment",
+            "Request supplier correction if quantity was mis-keyed",
+        ],
+    )
+
+
 def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem], List[str]]:
     """
     Executes the deterministic compliance rules against the ShipmentPacket.
@@ -648,40 +721,14 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 )
 
             # 7. RULE-V02-PO-QTY-TOLERANCE (WARNING)
-            if po_item.quantity > 0:
-                qty_diff_pct = ((inv_item.quantity - po_item.quantity) / po_item.quantity) * 100.0
-                if abs(qty_diff_pct) > po.quantity_tolerance_pct:
-                    desc = (
-                        f"Invoice quantity ({inv_item.quantity:g} {inv_item.uom}) deviates from "
-                        f"PO quantity ({po_item.quantity:g} {po_item.uom}) beyond allowed ±{po.quantity_tolerance_pct:g}% tolerance."
-                    )
-                    findings.append(
-                        DiscrepancyItem(
-                            id=f"DISC-QTY-{inv_item.line_no}",
-                            rule_id="RULE-V02-PO-QTY-TOLERANCE",
-                            category="COMMERCIAL_VARIANCE",
-                            severity="WARNING",
-                            sev="warn",
-                            title=f"Line #{inv_item.line_no}: Quantity Variance ({qty_diff_pct:+.1f}%) Exceeds ±{po.quantity_tolerance_pct:g}% PO Tolerance",
-                            description=desc,
-                            body=desc,
-                            impact="Quantity variance outside the configured PO tolerance may need buyer review or an updated invoice.",
-                            fix="Approve as authorized split shipment variance or request supplier re-issue at permitted balance.",
-                            source_doc_a="Buyer PO",
-                            source_field_a=f"line_items[{idx}].quantity",
-                            source_val_a=f"{po_item.quantity:g} {po_item.uom}",
-                            source_doc_b="Commercial Invoice",
-                            source_field_b=f"line_items[{idx}].quantity",
-                            source_val_b=f"{inv_item.quantity:g} {inv_item.uom}",
-                            highlight_cells=[f"po-open{inv_item.line_no}", f"inv-qty{inv_item.line_no}"],
-                            cells=[f"po-open{inv_item.line_no}", f"inv-qty{inv_item.line_no}"],
-                            locs=[["inv", "Commercial Invoice"], ["po", "Buyer PO"]],
-                            recommended_actions=[
-                                "Approve as authorized split/short shipment",
-                                "Request supplier correction if quantity was mis-keyed",
-                            ],
-                        )
-                    )
+            qty_disc = _check_quantity_tolerance(
+                inv_item=inv_item,
+                po_item=po_item,
+                tolerance_pct=po.quantity_tolerance_pct,
+                idx=idx,
+            )
+            if qty_disc is not None:
+                findings.append(qty_disc)
 
             # =========================================================================
             # TIER 3: COMPLIANCE ADVISORIES (HSN/HTS Root & Indian Export GST Route)
