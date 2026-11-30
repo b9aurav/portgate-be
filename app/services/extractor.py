@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import io
+import json
 import logging
 import re
 import time
@@ -85,7 +86,7 @@ You must NEVER perform arithmetic, recalculate line totals, fix typos, fill miss
     - Do NOT invent `export_tax_route="LUT_BOND"` unless the invoice explicitly mentions LUT, Bond, or IGST 0%; otherwise set `"UNKNOWN"`.
     - Capture `po_amendment_ref` on the invoice verbatim (e.g. `"CCA-01"`, or `"Not stated"` if printed as Not stated).
 • Always capture `line_no`, `part_number`, and `drawing_number` from the part/drawing column of each line on PO, Invoice, and Packing List EVEN WHEN the `desc` column is generic (e.g. `"Auto Parts"`).
-• Extract Buyer PO amendments (`po_amendments`: `amendment_ref`, `approval_date`, `line_no`, `approved_quantity`, `approved_unit_price`, `approved_line_value`, `notes` — always populate numeric `approved_unit_price` and `approved_line_value` when printed), any no-over-shipment statement (`no_overshipment_allowed`, `no_overshipment_statement`), PO packing terms (`po_pcs_per_carton`, `po_cartons_per_pallet`, `po_ispm15_required`), `required_documents` (only concrete named documents like commercial invoice, packing list, certificate of origin, bill of lading — omit generic catch-all clauses like "any export / import data required by applicable authorities"), `freight_insurance_statement`, `legacy_description_note`, Packing List carton allocations (`pl_carton_allocations`), `pl_pallet_count`, and `pl_ispm15_stated`.
+• Extract Buyer PO header details (`po_status`, `po_tolerance_pct`, `po_tolerance_statement` e.g. `"Split-shipment tolerance configured by buyer: +/- 5% of open balance."`, `po_shipment_ref`), each PO line's `qty`, `prior`, `open`, `line_value`, plus PO amendments (`po_amendments`: `amendment_ref`, `approval_date`, `line_no`, `approved_quantity`, `approved_unit_price`, `approved_line_value`, `notes` — always populate numeric `approved_unit_price` and `approved_line_value` when printed), any no-over-shipment statement (`no_overshipment_allowed`, `no_overshipment_statement`), PO packing terms (`po_pcs_per_carton`, `po_cartons_per_pallet`, `po_ispm15_required`), `required_documents` (only concrete named documents like commercial invoice, packing list, certificate of origin, bill of lading — omit generic catch-all clauses like "any export / import data required by applicable authorities"), `freight_insurance_statement`, `legacy_description_note`, `inv_shipment_ref`, `pl_shipment_ref`, Packing List carton allocations (`pl_carton_allocations`), `pl_pallet_count`, and `pl_ispm15_stated`. Keep `pl_lines[].qty = 0` when the Packing List prints cartons/weights without piece counts — do NOT copy invoice quantities onto packing list lines.
 • Include short verbatim `evidence_snippets` (each <= 200 chars, with `field`, `snippet`, 1-based `page`, and `doc` in `po`/`inv`/`pl`) backing key header and line fields (amendments, no-overshipment clause, unit rates, weights, cartons, HSN/HTS, Incoterms, GST/LUT declarations, packing terms, required documents).
 
 ════════════════════════════════════════════════════════════
@@ -299,6 +300,8 @@ def extracted_to_shipment_packet(
     extracted: ExtractedShipmentPacket,
     tolerance_pct: float = 5.0,
     shipment_id: Optional[str] = None,
+    portgate_id: Optional[str] = None,
+    is_demo_fixture: bool = False,
 ) -> ShipmentPacket:
     """
     Transforms Gemini's raw extraction object into the domain ShipmentPacket
@@ -312,6 +315,7 @@ def extracted_to_shipment_packet(
     for idx, po in enumerate(extracted.po_lines or []):
         line_no = int(po.line_no if getattr(po, "line_no", None) is not None else (idx + 1))
         base_qty = float(po.qty or 0)
+        prior_qty = float(getattr(po, "prior", 0) or 0)
         base_price = float(po.price or 0.0)
         base_total = (
             float(po.line_value)
@@ -337,13 +341,27 @@ def extracted_to_shipment_packet(
                 else round(approved_qty * approved_price, 2)
             )
             amend_ref = getattr(latest_amend, "amendment_ref", None)
+            open_bal = approved_qty
+            open_line_val = approved_total
         else:
             approved_qty = base_qty
             approved_price = base_price
             approved_total = base_total
             amend_ref = None
+            raw_open = getattr(po, "open", None)
+            if raw_open is not None and float(raw_open) > 0:
+                open_bal = float(raw_open)
+            elif prior_qty > 0 and base_qty > prior_qty:
+                open_bal = base_qty - prior_qty
+            else:
+                open_bal = base_qty
+            open_line_val = (
+                float(po.line_value)
+                if getattr(po, "line_value", None) is not None
+                else round(open_bal * approved_price, 2)
+            )
 
-        part_no = getattr(po, "part_number", None) or (po.sku or None)
+        part_no = getattr(po, "part_number", None)
         po_line_items.append(
             POLineItem(
                 line_no=line_no,
@@ -353,9 +371,12 @@ def extracted_to_shipment_packet(
                 description=po.desc or "",
                 hts_code=po.hts or "",
                 quantity=approved_qty,
+                prior_shipped=prior_qty,
+                open_balance=open_bal,
+                open_line_value_usd=open_line_val,
                 uom="PCS",
                 unit_price_usd=approved_price,
-                total_usd=approved_total,
+                total_usd=open_line_val if not latest_amend else approved_total,
                 base_quantity=base_qty,
                 base_unit_price_usd=base_price,
                 base_total_usd=base_total,
@@ -389,16 +410,36 @@ def extracted_to_shipment_packet(
     ]
     exporter_addr = ", ".join(exporter_parts) if exporter_parts else None
 
+    po_tol_stated = getattr(meta, "po_tolerance_pct", None)
+    eff_tol = float(po_tol_stated) if po_tol_stated is not None else float(tolerance_pct)
+    tol_stmt = getattr(meta, "po_tolerance_statement", None)
+    tol_src = (
+        f"PO stated ({tol_stmt})"
+        if tol_stmt
+        else (
+            f"PO stated (+/- {eff_tol:g}%)"
+            if po_tol_stated is not None
+            else f"Configured default (+/- {eff_tol:g}%)"
+        )
+    )
+    po_doc_ship_ref = getattr(meta, "po_shipment_ref", None) or (meta.shipment_ref or None)
+    inv_doc_ship_ref = getattr(meta, "inv_shipment_ref", None) or (meta.shipment_ref or None)
+    pl_doc_ship_ref = getattr(meta, "pl_shipment_ref", None) or (meta.shipment_ref or None)
+
     buyer_po = BuyerPO(
         po_number=meta.po_number or "",
         buyer_name=meta.importer_name or "",
         supplier_name=meta.exporter_name or None,
         supplier_address=exporter_addr,
         po_date=getattr(meta, "po_date", None) or meta.invoice_date or "",
+        po_status=getattr(meta, "po_status", None),
+        shipment_ref=po_doc_ship_ref,
         incoterms=meta.po_incoterm or meta.incoterm or "",
         incoterm=meta.po_incoterm or None,
         currency=getattr(meta, "po_currency", None) or getattr(meta, "currency", None) or None,
-        quantity_tolerance_pct=tolerance_pct,
+        quantity_tolerance_pct=eff_tol,
+        quantity_tolerance_source=tol_src,
+        tolerance_statement=tol_stmt,
         line_items=po_line_items,
         total_po_value_usd=sum(p.total_usd for p in po_line_items),
         amendments=domain_amendments,
@@ -490,21 +531,16 @@ def extracted_to_shipment_packet(
         total_net_weight_kg=inv_net_total,
         total_gross_weight_kg=inv_gross_total,
         total_invoice_value_usd=inv_value_total,
+        shipment_ref=inv_doc_ship_ref,
         line_items=inv_line_items,
     )
 
     pl_items: list[PackingListCartonGroup] = []
     for idx, line in enumerate(extracted.pl_lines or []):
         line_qty = float(getattr(line, "qty", 0) or 0)
-        if line_qty <= 0 and getattr(meta, "pl_carton_allocations", None):
-            line_qty = float(
-                sum(
-                    (alloc.total_pcs if alloc.total_pcs is not None else alloc.cartons * (alloc.pcs_per_carton or 0))
-                    for alloc in meta.pl_carton_allocations
-                )
-            )
-        if line_qty <= 0 and idx < len(extracted.inv_lines or []):
-            line_qty = float(extracted.inv_lines[idx].qty or 0)
+        pcs_per_ctn = getattr(line, "pcs_per_carton", None)
+        if line_qty <= 0 and pcs_per_ctn and getattr(line, "ctns", 0):
+            line_qty = float(int(line.ctns) * int(pcs_per_ctn))
         pl_items.append(
             PackingListCartonGroup(
                 line_no=int(line.line_no if getattr(line, "line_no", None) is not None else (idx + 1)),
@@ -512,7 +548,7 @@ def extracted_to_shipment_packet(
                 drawing_number=getattr(line, "drawing_number", None),
                 description=line.desc or "",
                 carton_count=int(getattr(line, "ctns", 0) or 0),
-                pcs_per_carton=getattr(line, "pcs_per_carton", None),
+                pcs_per_carton=pcs_per_ctn,
                 total_quantity=line_qty,
                 uom="PCS",
                 net_weight_kg=float(getattr(line, "net_wt_kg", 0.0) or 0.0),
@@ -554,6 +590,7 @@ def extracted_to_shipment_packet(
     packing_list = PackingList(
         pl_number=meta.packing_list_no or "",
         invoice_ref=meta.invoice_no or "",
+        shipment_ref=pl_doc_ship_ref,
         total_cartons=total_pl_cartons,
         total_quantity=sum(p.total_quantity for p in pl_items),
         total_net_weight_kg=pl_net_total,
@@ -685,8 +722,19 @@ def extracted_to_shipment_packet(
             doc="inv",
         )
 
+    doc_ship_ref = (
+        (meta.shipment_ref or "")
+        or (po_doc_ship_ref or "")
+        or (inv_doc_ship_ref or "")
+        or (pl_doc_ship_ref or "")
+    ).strip() or None
+    assigned_pg_id = (portgate_id or shipment_id or "").strip() or None
+
     return ShipmentPacket(
-        shipment_id=shipment_id or meta.shipment_ref or "SHP-PENDING",
+        shipment_id=doc_ship_ref or assigned_pg_id or "",
+        document_shipment_ref=doc_ship_ref,
+        portgate_id=assigned_pg_id,
+        is_demo_fixture=is_demo_fixture,
         corridor=corridor,
         port_of_loading=pol,
         port_of_discharge=pod,
@@ -699,186 +747,42 @@ def extracted_to_shipment_packet(
 
 
 # ---------------------------------------------------------------------------
-# Mock & Simulation Packet Builders (Canonical Shreeji Textiles Dataset)
+# Mock & Simulation Packet Builders (Single Source of Truth: golden_extraction.json)
 # ---------------------------------------------------------------------------
+_SHREEJI_FIXTURES_DIR = (
+    Path(__file__).resolve().parent.parent.parent / "tests" / "fixtures" / "shreeji_v1"
+)
+
+
+def _load_shreeji_fixture(filename: str) -> ExtractedShipmentPacket:
+    path = _SHREEJI_FIXTURES_DIR / filename
+    return ExtractedShipmentPacket.model_validate_json(path.read_text(encoding="utf-8"))
+
+
 def build_mock_packet() -> ExtractedShipmentPacket:
     """
-    Returns the canonical Shreeji Textiles sabotaged packet with planted discrepancies
-    for testing without calling external Gemini endpoints.
+    Loads the canonical Shreeji Textiles golden extraction JSON (matching
+    tests/fixtures/shreeji_v1/*.pdf) with zero hand-typed duplicates.
     """
-    metadata = ExtractedMetadata(
-        po_number="PO-PCR-45012",
-        buyer_po_ref="PO-PCR-45012",
-        invoice_no="SHR/EXP/26-27/0412",
-        invoice_date="14-Oct-2026",
-        packing_list_no="SHR/PL/0412",
-        shipment_ref="SHP-2026-8841",
-        exporter_name="Shreeji Textiles & Apparel Pvt. Ltd.",
-        exporter_street="Plot 2301, GIDC Pandesara",
-        exporter_city="Surat",
-        exporter_state="Gujarat",
-        exporter_postal="394221",
-        exporter_country_iso="IN",
-        exporter_gstin="24AABCS1429B1Z5",
-        exporter_iec="5214098211",
-        exporter_lut_arn="AD240426009182Z",
-        export_tax_route="LUT_BOND",
-        importer_name="Pacific Coast Retail Group LLC",
-        importer_city_state="Los Angeles, CA",
-        port_of_loading="INMUN1",
-        port_of_discharge="USLAX",
-        incoterm="FOB Mundra",
-        currency="USD",
-        po_incoterm="FOB Mundra",
-        po_currency="USD",
-        total_cartons_declared=100,
-        total_cartons=108,
-    )
-
-    po_lines = [
-        ExtractedPOLine(
-            sku="PCR-M-TEE-NVY-L",
-            desc="Men's 100% Combed Cotton Crewneck Tee (Knitted)",
-            hts="6109.10.0012",
-            qty=2000,
-            prior=0,
-            open=2000,
-            price=4.50,
-        ),
-        ExtractedPOLine(
-            sku="PCR-W-POLO-WHT-M",
-            desc="Women's Pique Polo Shirt",
-            hts="6106.10.0010",
-            qty=5000,
-            prior=3000,
-            open=2000,
-            price=6.00,
-        ),
-        ExtractedPOLine(
-            sku="PCR-H-HOOD-GRY-XL",
-            desc="Heavyweight Fleece Pullover Hoodie",
-            hts="6110.20.2079",
-            qty=1000,
-            prior=0,
-            open=1000,
-            price=11.00,
-        ),
-    ]
-
-    inv_lines = [
-        ExtractedInvLine(
-            desc="100% COTTON MENS ROUND NECK T-SHIRT (KNITTED) BATCH #44A",
-            hsn="6205.20.00",  # Planting 6205.20 vs 6109.10 HS root divergence
-            qty=2000,
-            rate=4.50,
-            line_total=9000.00,
-            net_wt_kg=380.0,
-            gross_wt_kg=420.0,
-            ctns=40,
-        ),
-        ExtractedInvLine(
-            desc="LADIES COTTON PIQUE COLLAR T-SHIRT WHITE",
-            hsn="6106.10.00",
-            qty=2050,  # Partial vs 5000 PO qty (-59%)
-            rate=6.40,  # Planting price variance ($6.40 vs $6.00)
-            line_total=13120.00,
-            net_wt_kg=410.0,
-            gross_wt_kg=450.0,
-            ctns=30,
-        ),
-        ExtractedInvLine(
-            desc="FLEECE PULLOVER HOODIE HEAVY GREY XL",
-            hsn="6110.20.00",
-            qty=1000,
-            rate=11.00,
-            line_total=11000.00,
-            net_wt_kg=680.0,
-            gross_wt_kg=620.0,  # Physical weight inversion (Net 680 > Gross 620) per scripts/test_tally_inv.pdf
-            ctns=30,  # Total 100 CTNS vs PL 108 CTNS per scripts/test_pl.pdf
-        ),
-    ]
-
-    pl_lines = [
-        ExtractedPLLine(
-            desc="Cartons 1-40: 100% COTTON MENS ROUND NECK T-SHIRT",
-            ctns=40,
-            net_wt_kg=380.0,
-            gross_wt_kg=420.0,
-        ),
-        ExtractedPLLine(
-            desc="Cartons 41-70: LADIES COTTON PIQUE COLLAR T-SHIRT WHITE",
-            ctns=30,
-            net_wt_kg=410.0,
-            gross_wt_kg=450.0,
-        ),
-        ExtractedPLLine(
-            desc="Cartons 71-108: FLEECE PULLOVER HOODIE HEAVY GREY XL",
-            ctns=38,  # 108 CTNS total vs 100 CTNS on invoice per scripts/test_pl.pdf
-            net_wt_kg=580.0,
-            gross_wt_kg=620.0,
-        ),
-    ]
-
-    return ExtractedShipmentPacket(
-        metadata=metadata,
-        po_lines=po_lines,
-        inv_lines=inv_lines,
-        pl_lines=pl_lines,
-    )
+    return _load_shreeji_fixture("golden_extraction.json")
 
 
 def build_mock_revised_packet(packet: ShipmentPacket) -> ShipmentPacket:
     """
-    Simulates a supplier correcting their Commercial Invoice and Packing List:
-    - Resolves carton mismatch (aligns invoice cartons to packing list cartons)
-    - Fixes weight physics inversion (net <= gross)
-    - Standardizes UOM across documents
-    - Corrects line total math arithmetic
-    - Aligns HSN root to PO HTS root
-    - Corrects unit prices to match agreed PO rates
+    Demo simulation (B1/B2): applies the golden Rev v2 extraction JSON (no fabricated
+    ARNs, fallback carton counts, or 90%-of-gross math) so the rule engine runs fresh.
+    Only callable when packet.is_demo_fixture is True.
     """
-    revised = copy.deepcopy(packet)
-    inv = revised.commercial_invoice
-    pl = revised.packing_list
-    po = revised.buyer_po
-
-    # 1. Carton count sync: invoice matches packing list
-    inv.total_cartons_declared = pl.total_cartons
-    for idx, inv_item in enumerate(inv.line_items):
-        if idx < len(pl.items):
-            inv_item.carton_count = pl.items[idx].carton_count
-            inv_item.net_weight_kg = pl.items[idx].net_weight_kg
-            inv_item.gross_weight_kg = pl.items[idx].gross_weight_kg
-
-    # 2. Weight physics fix: ensure net < gross
-    if pl.total_net_weight_kg >= pl.total_gross_weight_kg:
-        pl.total_net_weight_kg = round(pl.total_gross_weight_kg * 0.90, 1)
-
-    inv.total_net_weight_kg = pl.total_net_weight_kg
-    inv.total_gross_weight_kg = pl.total_gross_weight_kg
-
-    for item in pl.items:
-        if item.net_weight_kg >= item.gross_weight_kg:
-            item.net_weight_kg = round(item.gross_weight_kg * 0.90, 1)
-
-    # 3. Synchronize line items with PO (rates, UOM, HSN, line total math)
-    if po:
-        for idx, inv_item in enumerate(inv.line_items):
-            po_item = next(
-                (p for p in po.line_items if p.line_no == (inv_item.po_line_ref or inv_item.line_no)),
-                po.line_items[idx] if idx < len(po.line_items) else None,
-            )
-            if po_item:
-                inv_item.unit_price_usd = po_item.unit_price_usd
-                inv_item.uom = po_item.uom
-                hsn_root = po_item.hts_code.replace(".", "")[:6]
-                inv_item.hsn_code = f"{hsn_root[:4]}.{hsn_root[4:6]}.00"
-                inv_item.total_usd = round(inv_item.quantity * inv_item.unit_price_usd, 2)
-
-    inv.total_invoice_value_usd = sum(l.total_usd for l in inv.line_items)
-
-    if inv.export_tax_route == "LUT_BOND" and not inv.lut_arn_number:
-        inv.lut_arn_number = "AD240426009182Z"
-
-    return revised
+    if not getattr(packet, "is_demo_fixture", False):
+        raise PermissionError(
+            "Simulated supplier revision is only allowed for seeded demo fixtures."
+        )
+    revised_extracted = _load_shreeji_fixture("golden_revised_extraction.json")
+    tol = packet.buyer_po.quantity_tolerance_pct if packet.buyer_po else 5.0
+    return extracted_to_shipment_packet(
+        revised_extracted,
+        tolerance_pct=tol,
+        portgate_id=getattr(packet, "portgate_id", None) or getattr(packet, "shipment_id", None),
+        is_demo_fixture=True,
+    )
 

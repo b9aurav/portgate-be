@@ -1,0 +1,193 @@
+{
+  "metadata": {
+    "po_number": "PO-PCR-45012",
+    "buyer_po_ref": "PO-PCR-45012",
+    "po_date": "14-Oct-2026",
+    "po_status": "Partially Received",
+    "po_tolerance_pct": 5.0,
+    "po_tolerance_statement": "Split-shipment tolerance configured by buyer: +/- 5% of open balance.",
+    "po_amendment_ref": null,
+    "po_amendments": [],
+    "no_overshipment_allowed": false,
+    "no_overshipment_statement": null,
+    "po_pcs_per_carton": null,
+    "po_cartons_per_pallet": null,
+    "po_ispm15_required": null,
+    "required_documents": [],
+    "invoice_no": "SHR/EXP/26-27/0412",
+    "invoice_date": "14-Oct-2026",
+    "packing_list_no": "SHR/PL/0412",
+    "shipment_ref": "SHP-2026-8841",
+    "po_shipment_ref": "SHP-2026-8841",
+    "inv_shipment_ref": "SHP-2026-8841",
+    "pl_shipment_ref": "SHP-2026-8841",
+    "total_cartons_declared": 108,
+    "total_net_weight_declared_kg": 1370.0,
+    "total_gross_weight_declared_kg": 1490.0,
+    "invoice_total_declared_usd": 32300.0,
+    "freight_insurance_statement": null,
+    "legacy_description_note": null,
+    "total_cartons": 108,
+    "pl_pallet_count": null,
+    "pl_ispm15_stated": null,
+    "pl_carton_allocations": [],
+    "pl_total_net_weight_kg": 1370.0,
+    "pl_total_gross_weight_kg": 1490.0,
+    "exporter_name": "Shreeji Textiles & Apparel Pvt. Ltd.",
+    "exporter_street": "Plot 2301, GIDC Pandesara",
+    "exporter_city": "Surat",
+    "exporter_state": "Gujarat",
+    "exporter_postal": "394221",
+    "exporter_country_iso": "IN",
+    "exporter_gstin": "24AABCS1429B1Z5",
+    "exporter_iec": "5214098211",
+    "exporter_lut_arn": "AD240426009182Z",
+    "export_tax_route": "LUT_BOND",
+    "importer_name": "Pacific Coast Retail Group LLC",
+    "importer_city_state": "Los Angeles, CA",
+    "port_of_loading": "INMUN1",
+    "port_of_discharge": "USLAX",
+    "pl_port_of_discharge": "USLAX",
+    "incoterm": "FOB Mundra",
+    "currency": "USD",
+    "po_incoterm": "FOB Mundra",
+    "po_currency": "USD",
+    "evidence_snippets": [
+      {
+        "field": "metadata.po_tolerance_pct",
+        "snippet": "Split-shipment tolerance configured by buyer: +/- 5% of open balance.",
+        "page": 1,
+        "doc": "po"
+      },
+      {
+        "field": "inv_lines[1].rate",
+        "snippet": "2 LADIES COTTON PIQUE COLLAR T-SHIRT WHITE 6106.10.00 2050 6.00 PCS 12300.00",
+        "page": 1,
+        "doc": "inv"
+      },
+      {
+        "field": "inv_lines[2].weights",
+        "snippet": "Line 3 FLEECE PULLOVER HOODIE HEAVY GREY XL 38 580.00 620.00",
+        "page": 1,
+        "doc": "inv"
+      }
+    ]
+  },
+  "po_lines": [
+    {
+      "line_no": 1,
+      "sku": "PCR-M-TEE-NVY-L",
+      "part_number": null,
+      "drawing_number": null,
+      "desc": "Men's 100% Combed Cotton Crewneck Tee (Knitted)",
+      "hts": "6109.10.0012",
+      "qty": 2000,
+      "prior": 0,
+      "open": 2000,
+      "price": 4.5,
+      "line_value": 9000.0
+    },
+    {
+      "line_no": 2,
+      "sku": "PCR-W-POLO-WHT-M",
+      "part_number": null,
+      "drawing_number": null,
+      "desc": "Women's Pique Polo Shirt",
+      "hts": "6106.10.0010",
+      "qty": 5000,
+      "prior": 3000,
+      "open": 2000,
+      "price": 6.0,
+      "line_value": 12000.0
+    },
+    {
+      "line_no": 3,
+      "sku": "PCR-H-HOOD-GRY-XL",
+      "part_number": null,
+      "drawing_number": null,
+      "desc": "Heavyweight Fleece Pullover Hoodie",
+      "hts": "6110.20.2079",
+      "qty": 1000,
+      "prior": 0,
+      "open": 1000,
+      "price": 11.0,
+      "line_value": 11000.0
+    }
+  ],
+  "inv_lines": [
+    {
+      "line_no": 1,
+      "part_number": null,
+      "drawing_number": null,
+      "desc": "Men's 100% Combed Cotton Crewneck Tee (Knitted)",
+      "hsn": "6109.10.00",
+      "qty": 2000,
+      "rate": 4.5,
+      "line_total": 9000.0,
+      "net_wt_kg": 380.0,
+      "gross_wt_kg": 420.0,
+      "ctns": 40
+    },
+    {
+      "line_no": 2,
+      "part_number": null,
+      "drawing_number": null,
+      "desc": "Women's Pique Polo Shirt",
+      "hsn": "6106.10.00",
+      "qty": 2050,
+      "rate": 6.0,
+      "line_total": 12300.0,
+      "net_wt_kg": 410.0,
+      "gross_wt_kg": 450.0,
+      "ctns": 30
+    },
+    {
+      "line_no": 3,
+      "part_number": null,
+      "drawing_number": null,
+      "desc": "Heavyweight Fleece Pullover Hoodie",
+      "hsn": "6110.20.00",
+      "qty": 1000,
+      "rate": 11.0,
+      "line_total": 11000.0,
+      "net_wt_kg": 580.0,
+      "gross_wt_kg": 620.0,
+      "ctns": 38
+    }
+  ],
+  "pl_lines": [
+    {
+      "line_no": 1,
+      "part_number": null,
+      "drawing_number": null,
+      "desc": "Men's 100% Combed Cotton Crewneck Tee (Knitted)",
+      "qty": 2000,
+      "ctns": 40,
+      "pcs_per_carton": 50,
+      "net_wt_kg": 380.0,
+      "gross_wt_kg": 420.0
+    },
+    {
+      "line_no": 2,
+      "part_number": null,
+      "drawing_number": null,
+      "desc": "Women's Pique Polo Shirt",
+      "qty": 2050,
+      "ctns": 30,
+      "pcs_per_carton": null,
+      "net_wt_kg": 410.0,
+      "gross_wt_kg": 450.0
+    },
+    {
+      "line_no": 3,
+      "part_number": null,
+      "drawing_number": null,
+      "desc": "Heavyweight Fleece Pullover Hoodie",
+      "qty": 1000,
+      "ctns": 38,
+      "pcs_per_carton": null,
+      "net_wt_kg": 580.0,
+      "gross_wt_kg": 620.0
+    }
+  ]
+}

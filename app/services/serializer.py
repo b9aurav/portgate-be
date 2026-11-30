@@ -10,10 +10,10 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from app.schemas.api import AuditResponse, AuditSummary, DiscrepancyItem
-from app.schemas.domain import ShipmentPacket
+from app.schemas.api import AuditResponse, AuditSummary, DiscrepancyItem, ReviewFieldDetail
+from app.schemas.domain import EvidenceSnippet, ShipmentPacket
 
 # ---------------------------------------------------------------------------
 # CBP MID Code Generator
@@ -226,6 +226,212 @@ def calculate_extraction_confidence(packet: ShipmentPacket) -> tuple[float, list
     return confidence_pct, low_confidence_fields
 
 
+def _match_evidence_for_field(
+    evidence_pool: List[EvidenceSnippet],
+    doc_key: str,
+    field_token: str,
+) -> Optional[EvidenceSnippet]:
+    token_l = field_token.lower()
+    for ev in evidence_pool:
+        if ev.doc and ev.doc.lower() != doc_key.lower():
+            continue
+        if token_l and token_l in ev.field.lower():
+            return ev
+    return None
+
+
+def collect_review_fields(
+    packet: ShipmentPacket,
+    low_confidence_fields: List[str],
+) -> List[ReviewFieldDetail]:
+    """Builds structured review-field metadata (C1) for UI navigation & highlight."""
+    if not low_confidence_fields:
+        return []
+    inv = packet.commercial_invoice
+    pl = packet.packing_list
+    po = packet.buyer_po
+    evidence_pool = list(getattr(packet, "evidence_snippets", None) or [])
+    details: List[ReviewFieldDetail] = []
+
+    line_re = re.compile(r"line_items\[(\d+)\]\.(.+)$")
+
+    for raw_key in low_confidence_fields:
+        base_key = raw_key.split(" (")[0].strip()
+        note = raw_key.split(" (", 1)[1].rstrip(")") if " (" in raw_key else ""
+        m = line_re.search(base_key)
+        if m:
+            idx = int(m.group(1))
+            attr = m.group(2)
+            line_no = inv.line_items[idx].line_no if idx < len(inv.line_items) else idx + 1
+            item = inv.line_items[idx] if idx < len(inv.line_items) else None
+            val = ""
+            label = attr.replace("_", " ").title()
+            hl = f"inv-desc{line_no}"
+            reason = "Missing, ambiguous, or low-confidence extraction"
+            if attr == "hsn_code":
+                label = "HSN Code"
+                val = item.hsn_code if item else ""
+                hl = f"inv-hsn{line_no}"
+                reason = "HSN code fewer than 4 digits or missing"
+            elif attr == "unit_price":
+                label = "Unit Price"
+                val = f"${item.unit_price_usd:.2f}" if item else ""
+                hl = f"inv-rate{line_no}"
+                reason = "Missing or non-positive unit price"
+            elif attr == "quantity":
+                label = "Quantity"
+                val = f"{item.quantity:g}" if item else ""
+                hl = f"inv-qty{line_no}"
+                reason = "Missing or non-positive quantity"
+            elif attr == "line_value":
+                label = "Line Value"
+                val = f"${item.total_usd:,.2f}" if item else ""
+                hl = f"inv-amt{line_no}"
+                reason = "Missing or non-positive line value"
+            elif attr == "part_number":
+                label = "Part Number"
+                val = (item.part_number or "") if item else ""
+                reason = "PO specifies part numbers, absent on invoice line"
+            elif attr in ("po_line_match", "match_confidence"):
+                label = "PO Line Match"
+                val = (item.description[:60] if item else "")
+                reason = (
+                    f"Line match confidence {getattr(item, 'match_confidence', 'REVIEW_REQUIRED')}"
+                    if item
+                    else "Could not confidently match invoice line to PO"
+                )
+            elif attr == "description":
+                label = "Description"
+                val = (item.description if item else "")
+                reason = "Short or truncated commodity description"
+            details.append(
+                ReviewFieldDetail(
+                    field=raw_key,
+                    document="Commercial Invoice",
+                    doc_key="inv",
+                    line=line_no,
+                    label=label,
+                    extracted_value=val or "Missing",
+                    reason=reason,
+                    evidence=_match_evidence_for_field(evidence_pool, "inv", attr),
+                    highlight_cell=hl,
+                )
+            )
+            continue
+
+        doc_key = "inv"
+        doc_label = "Commercial Invoice"
+        if base_key.startswith("packing_list."):
+            doc_key = "pl"
+            doc_label = "Packing List"
+        elif base_key.startswith("buyer_po."):
+            doc_key = "po"
+            doc_label = "Buyer PO"
+
+        attr = base_key.split(".", 1)[1] if "." in base_key else base_key
+        hl_map = {
+            "po_number": "po-num",
+            "buyer_name": "po-buyer",
+            "total_value": "po-total",
+            "invoice_number": "inv-num",
+            "invoice_date": "inv-date",
+            "exporter_name": "inv-exporter",
+            "exporter_gstin": "inv-gstin",
+            "buyer_po_ref": "inv-poref",
+            "total_cartons_declared": "inv-ctns",
+            "weights": "inv-gross-wt",
+            "pl_number": "pl-num",
+            "total_cartons": "pl-ctns",
+            "gross_weight": "pl-gross-wt",
+        }
+        val_map = {
+            "po_number": po.po_number if po else "",
+            "buyer_name": po.buyer_name if po else "",
+            "total_value": f"${po.total_po_value_usd:,.2f}" if po else "",
+            "invoice_number": inv.invoice_number,
+            "invoice_date": inv.invoice_date,
+            "exporter_name": inv.exporter_name,
+            "exporter_gstin": inv.exporter_gstin or "",
+            "buyer_po_ref": inv.buyer_po_ref or "",
+            "total_cartons_declared": str(inv.total_cartons_declared),
+            "weights": f"Net {inv.total_net_weight_kg:.1f} / Gross {inv.total_gross_weight_kg:.1f} kg",
+            "pl_number": pl.pl_number,
+            "total_cartons": str(pl.total_cartons),
+            "gross_weight": f"{pl.total_gross_weight_kg:.1f} kg",
+        }
+        details.append(
+            ReviewFieldDetail(
+                field=raw_key,
+                document=doc_label,
+                doc_key=doc_key,
+                line=None,
+                label=attr.replace("_", " ").title(),
+                extracted_value=val_map.get(attr, "") or "Missing",
+                reason=note or "Missing or low-confidence field during extraction",
+                evidence=_match_evidence_for_field(evidence_pool, doc_key, attr),
+                highlight_cell=hl_map.get(attr),
+            )
+        )
+    return details
+
+
+def _tag_unverified_findings(
+    findings: List[DiscrepancyItem],
+    low_confidence_fields: List[str],
+) -> None:
+    """A7: Tags findings touching needs-review fields with unverified_data=True."""
+    if not low_confidence_fields:
+        return
+
+    alias_map = {
+        "unit_price": ("unit_price", "rate", "price"),
+        "quantity": ("quantity", "qty", "overship"),
+        "line_value": ("total_usd", "line_total", "value"),
+        "hsn_code": ("hsn", "hts", "hs"),
+        "total_cartons_declared": ("carton", "ctns"),
+        "total_cartons": ("carton", "ctns"),
+        "weights": ("weight", "net", "gross"),
+        "gross_weight": ("weight", "gross"),
+        "buyer_po_ref": ("buyer_po_ref", "po_number", "po_ref"),
+        "po_number": ("buyer_po_ref", "po_number"),
+        "exporter_name": ("exporter_name", "supplier"),
+        "exporter_gstin": ("gstin", "lut"),
+        "part_number": ("part_number", "desc"),
+        "po_line_match": ("po_line", "desc", "match"),
+        "match_confidence": ("po_line", "desc", "match"),
+    }
+
+    line_re = re.compile(r"line_items\[(\d+)\]\.(.+)$")
+    for f in findings:
+        matched_fields: List[str] = []
+        f_fields = f"{f.source_field_a} {f.source_field_b} {f.rule_id} {f.id}".lower()
+        for raw_key in low_confidence_fields:
+            base = raw_key.split(" (")[0].strip()
+            m = line_re.search(base)
+            if m:
+                idx_str = f"line_items[{m.group(1)}]"
+                line_num_str = f"#{int(m.group(1)) + 1}"
+                attr = m.group(2)
+                tokens = alias_map.get(attr, (attr,))
+                same_line = (idx_str in f_fields) or (line_num_str in (f.title or "").lower())
+                if same_line and any(t in f_fields for t in tokens):
+                    matched_fields.append(raw_key)
+            else:
+                attr = base.split(".", 1)[1] if "." in base else base
+                tokens = alias_map.get(attr, (attr,))
+                if any(t in f_fields for t in tokens):
+                    matched_fields.append(raw_key)
+
+        if matched_fields:
+            f.unverified_data = True
+            f.unverified_fields = matched_fields
+            prefix = "[Based on unverified extracted data] "
+            if f.description and not f.description.startswith(prefix):
+                f.description = prefix + f.description
+            if f.body and not f.body.startswith(prefix):
+                f.body = prefix + f.body
+
+
 # ---------------------------------------------------------------------------
 # AuditResponse Builder
 # ---------------------------------------------------------------------------
@@ -257,6 +463,8 @@ def build_audit_response(
     warn_count = sum(1 for f in findings if f.severity == "WARNING")
 
     confidence_pct, low_confidence_fields = calculate_extraction_confidence(packet)
+    review_fields = collect_review_fields(packet, low_confidence_fields)
+    _tag_unverified_findings(findings, low_confidence_fields)
 
     status = "VERIFIED_CLEAN"
     if unresolved_count > 0 or len(low_confidence_fields) > 0:
@@ -288,10 +496,18 @@ def build_audit_response(
             "desc": l.description,
             "hts": l.hts_code,
             "qty": int(l.quantity),
-            "prior": 0,
-            "open": int(l.quantity),
+            "prior": int(l.prior_shipped) if getattr(l, "prior_shipped", None) is not None else 0,
+            "open": (
+                int(l.open_balance)
+                if getattr(l, "open_balance", None) is not None and float(l.open_balance or 0) > 0
+                else int(l.quantity)
+            ),
             "price": l.unit_price_usd,
-            "total": l.total_usd,
+            "total": (
+                float(l.open_line_value_usd)
+                if getattr(l, "open_line_value_usd", None) is not None and float(l.open_line_value_usd or 0) > 0
+                else l.total_usd
+            ),
             "base_qty": int(l.base_quantity) if getattr(l, "base_quantity", None) is not None else int(l.quantity),
             "base_price": getattr(l, "base_unit_price_usd", None) if getattr(l, "base_unit_price_usd", None) is not None else l.unit_price_usd,
             "base_total": getattr(l, "base_total_usd", None) if getattr(l, "base_total_usd", None) is not None else l.total_usd,
@@ -463,9 +679,29 @@ def build_audit_response(
         city=exp_city,
     )
 
+    doc_shipment_ref = (
+        getattr(packet, "document_shipment_ref", None)
+        or (getattr(po, "shipment_ref", None) if po else None)
+        or getattr(inv, "shipment_ref", None)
+        or getattr(pl, "shipment_ref", None)
+        or ""
+    )
+    portgate_id_val = getattr(packet, "portgate_id", None) or session_token or packet.shipment_id
+    is_demo_val = bool(getattr(packet, "is_demo_fixture", False))
+
     metadata_ui: Dict[str, Any] = {
         "po_number": po.po_number if po else (inv.buyer_po_ref or ""),
         "po_date": (getattr(po, "po_date", None) or "") if po else "",
+        "po_status": (getattr(po, "po_status", None) or "") if po else "",
+        "po_tolerance_pct": getattr(po, "quantity_tolerance_pct", None) if po else None,
+        "po_tolerance_source": (getattr(po, "quantity_tolerance_source", None) or "") if po else "",
+        "po_tolerance_statement": (getattr(po, "tolerance_statement", None) or "") if po else "",
+        "po_shipment_ref": (getattr(po, "shipment_ref", None) or "") if po else "",
+        "inv_shipment_ref": getattr(inv, "shipment_ref", None) or "",
+        "pl_shipment_ref": getattr(pl, "shipment_ref", None) or "",
+        "document_shipment_ref": doc_shipment_ref,
+        "portgate_id": portgate_id_val,
+        "is_demo_fixture": is_demo_val,
         "buyer_po_ref": inv_declared_po,
         "invoice_po_ref": inv_declared_po,
         "po_supplier_name": (getattr(po, "supplier_name", None) or getattr(po, "vendor_name", None) or "") if po else "",
@@ -519,7 +755,10 @@ def build_audit_response(
         packet=packet,
         summary=summary,
         discrepancies=findings,
-        shipment_ref=packet.shipment_id,
+        shipment_ref=doc_shipment_ref,
+        portgate_id=portgate_id_val,
+        is_demo_fixture=is_demo_val,
+        is_offline_sample=False,
         mid_code=mid_code,
         metadata=metadata_ui,
         po_lines=po_lines_ui,
@@ -532,5 +771,6 @@ def build_audit_response(
         link_revoked=False,
         extraction_confidence_pct=confidence_pct,
         low_confidence_fields=low_confidence_fields,
+        review_fields=review_fields,
     )
 

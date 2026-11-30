@@ -48,6 +48,22 @@ class DiscrepancyItem(BaseModel):
     impact: Optional[str] = None
     fix: Optional[str] = None
     evidence: List[EvidenceSnippet] = Field(default_factory=list)
+    unverified_data: bool = False
+    unverified_fields: List[str] = Field(default_factory=list)
+
+
+class ReviewFieldDetail(BaseModel):
+    """Structured detail for a missing or needs-review extracted field (C1)."""
+
+    field: str
+    document: str
+    doc_key: Literal["po", "inv", "pl"] = "inv"
+    line: Optional[int] = None
+    label: str
+    extracted_value: str
+    reason: str
+    evidence: Optional[EvidenceSnippet] = None
+    highlight_cell: Optional[str] = None
 
 
 class AuditSummary(BaseModel):
@@ -78,7 +94,10 @@ class AuditResponse(BaseModel):
     discrepancies: List[DiscrepancyItem] = Field(default_factory=list)
 
     # Flattened UI Compatibility Fields (consumed directly by DocumentViewer & AuditSidebar)
-    shipment_ref: str = "SHP-2026-8841"
+    shipment_ref: str = ""
+    portgate_id: str = ""
+    is_demo_fixture: bool = False
+    is_offline_sample: bool = False
     mid_code: str = ""
     metadata: Optional[Dict[str, Any]] = None
     po_lines: List[Dict[str, Any]] = Field(default_factory=list)
@@ -95,6 +114,7 @@ class AuditResponse(BaseModel):
     reopened_for_revision: bool = False
     extraction_confidence_pct: float = 99.4
     low_confidence_fields: List[str] = Field(default_factory=list)
+    review_fields: List[ReviewFieldDetail] = Field(default_factory=list)
     supplier_token_hash: Optional[str] = None
     supplier_token: Optional[str] = None
 

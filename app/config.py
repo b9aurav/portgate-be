@@ -166,6 +166,10 @@ REQUIRED_DOCS_MISSING_SEVERITY: str = os.getenv("REQUIRED_DOCS_MISSING_SEVERITY"
 COPIED_PRIOR_DESC_RULE_ENABLED: bool = os.getenv("COPIED_PRIOR_DESC_RULE_ENABLED", "false").strip().lower() in ("true", "1", "yes", "on")
 COPIED_PRIOR_DESC_SEVERITY: str = os.getenv("COPIED_PRIOR_DESC_SEVERITY", "advisory").strip().lower()
 UNMATCHED_TOTAL_COMPARE_SEVERITY: str = os.getenv("UNMATCHED_TOTAL_COMPARE_SEVERITY", "warning").strip().lower()
+WEIGHT_XDOC_EPSILON_KG: float = 0.5
+WEIGHT_XDOC_SEVERITY: str = os.getenv("WEIGHT_XDOC_SEVERITY", "critical").strip().lower()
+WEIGHT_EQUALITY_SEVERITY: str = os.getenv("WEIGHT_EQUALITY_SEVERITY", "advisory").strip().lower()
+PL_NO_QTY_SEVERITY: str = os.getenv("PL_NO_QTY_SEVERITY", "advisory").strip().lower()
 
 
 def _resolve_rule_severity(env_name: str, constant_default: str) -> str:
@@ -218,6 +222,25 @@ def get_copied_prior_desc_severity() -> str:
 
 def get_unmatched_total_compare_severity() -> str:
     return _resolve_rule_severity("UNMATCHED_TOTAL_COMPARE_SEVERITY", UNMATCHED_TOTAL_COMPARE_SEVERITY)
+
+
+def get_weight_xdoc_epsilon_kg() -> float:
+    try:
+        return max(0.0, float(os.getenv("WEIGHT_XDOC_EPSILON_KG", str(WEIGHT_XDOC_EPSILON_KG))))
+    except ValueError:
+        return WEIGHT_XDOC_EPSILON_KG
+
+
+def get_weight_xdoc_severity() -> str:
+    return _resolve_rule_severity("WEIGHT_XDOC_SEVERITY", WEIGHT_XDOC_SEVERITY)
+
+
+def get_weight_equality_severity() -> str:
+    return _resolve_rule_severity("WEIGHT_EQUALITY_SEVERITY", WEIGHT_EQUALITY_SEVERITY)
+
+
+def get_pl_no_qty_severity() -> str:
+    return _resolve_rule_severity("PL_NO_QTY_SEVERITY", PL_NO_QTY_SEVERITY)
 
 
 # ---------------------------------------------------------------------------

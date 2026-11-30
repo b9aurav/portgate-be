@@ -119,6 +119,9 @@ class ExtractedMetadata(BaseModel):
         description="Buyer PO reference explicitly printed on Commercial Invoice",
     )
     po_date: Optional[str] = Field(default=None, description="Buyer PO date as printed")
+    po_status: Optional[str] = Field(default=None, description="Buyer PO status if printed, e.g. 'Partially Received'")
+    po_tolerance_pct: Optional[float] = Field(default=None, description="Explicit numeric quantity tolerance percentage printed on Buyer PO, e.g. 5.0")
+    po_tolerance_statement: Optional[str] = Field(default=None, description="Verbatim tolerance note from Buyer PO if printed")
     po_amendment_ref: Optional[str] = Field(
         default=None,
         description="PO amendment reference printed on the Commercial Invoice (e.g. 'CCA-01' or 'Not stated' if printed as Not stated).",
@@ -147,6 +150,9 @@ class ExtractedMetadata(BaseModel):
     invoice_date: str = Field(default="", description="Invoice date as printed")
     packing_list_no: str = Field(default="", description="Packing list document number")
     shipment_ref: str = Field(default="", description="Shipment reference or booking ref if printed")
+    po_shipment_ref: Optional[str] = Field(default=None, description="Shipment reference printed on Buyer PO")
+    inv_shipment_ref: Optional[str] = Field(default=None, description="Shipment reference printed on Commercial Invoice")
+    pl_shipment_ref: Optional[str] = Field(default=None, description="Shipment reference printed on Packing List")
     total_cartons_declared: Optional[int] = Field(
         default=None,
         description="Total cartons explicitly printed on Commercial Invoice header/summary",

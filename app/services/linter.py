@@ -172,13 +172,18 @@ def _match_line_to_po(
         # Part number was present on invoice/PL but matched no PO line
         return None, "REVIEW_REQUIRED", "UNMATCHED"
 
-    # 2. Line number match
+    # 2. Line number match (skip if exact normalized description matches a different PO line, e.g. reordered rows)
     target_line_no = po_line_ref or line_no
-    for p in po_lines:
-        if p.line_no == target_line_no and _is_commodity_compatible(description, hsn_code, p):
-            # If PO expects a part number on this line and invoice omitted it -> REVIEW_REQUIRED
-            conf = "REVIEW_REQUIRED" if (getattr(p, "part_number", None) and not item_codes) else "HIGH"
-            return p, conf, "LINE_NUMBER"
+    exact_desc_other = bool(
+        desc_norm
+        and any(_norm_desc(q.description) == desc_norm and q.line_no != target_line_no for q in po_lines)
+    )
+    if not exact_desc_other:
+        for p in po_lines:
+            if p.line_no == target_line_no and _is_commodity_compatible(description, hsn_code, p):
+                # If PO expects a part number on this line and invoice omitted it -> REVIEW_REQUIRED
+                conf = "REVIEW_REQUIRED" if (getattr(p, "part_number", None) and not item_codes) else "HIGH"
+                return p, conf, "LINE_NUMBER"
 
     # 3. Exact normalized description match
     if desc_norm:
@@ -225,17 +230,54 @@ def _match_pl_line_to_po(
     po_lines: List[POLineItem],
     total_pl_lines: int = 1,
 ) -> Optional[POLineItem]:
+    clean_pl_desc = re.sub(r"^cartons\s+\d+\s*-\s*\d+\s*:\s*", "", pl_item.description or "", flags=re.I)
     po_item, _, _ = _match_line_to_po(
         line_no=pl_item.line_no,
         part_number=getattr(pl_item, "part_number", None),
         sku=None,
-        description=pl_item.description,
+        description=clean_pl_desc,
         hsn_code=None,
         po_line_ref=None,
         po_lines=po_lines,
         total_doc_lines=total_pl_lines,
     )
     return po_item
+
+
+def _match_pl_line_to_inv(
+    inv_item: InvoiceLineItem,
+    pl_items: List[PackingListCartonGroup],
+) -> Optional[PackingListCartonGroup]:
+    """
+    Matches an Invoice line to a Packing List line strictly without positional array fallback:
+    1. part_number -> 2. normalized description -> 3. line_no -> 4. single-line pair.
+    """
+    if not pl_items:
+        return None
+    inv_code = _norm_code(getattr(inv_item, "part_number", None))
+    inv_desc_norm = _norm_desc(inv_item.description)
+
+    if inv_code:
+        for pl_it in pl_items:
+            if _norm_code(getattr(pl_it, "part_number", None)) == inv_code:
+                return pl_it
+
+    def _clean_pl_norm(d: str) -> str:
+        return _norm_desc(re.sub(r"^cartons\s+\d+\s*-\s*\d+\s*:\s*", "", d or "", flags=re.I))
+
+    if inv_desc_norm:
+        for pl_it in pl_items:
+            if _clean_pl_norm(pl_it.description) == inv_desc_norm:
+                return pl_it
+
+    target_line = inv_item.po_line_ref or inv_item.line_no
+    for pl_it in pl_items:
+        if pl_it.line_no == target_line or pl_it.line_no == inv_item.line_no:
+            return pl_it
+
+    if len(pl_items) == 1:
+        return pl_items[0]
+    return None
 
 
 def _fmt_qty(val: float) -> str:
@@ -250,20 +292,35 @@ def _check_quantity_tolerance(
     po_item: POLineItem,
     tolerance_pct: float,
     idx: int,
-) -> Optional[DiscrepancyItem]:
-    """Checks invoice vs. PO quantity variance against configured tolerance."""
-    if po_item.quantity <= 0:
-        return None
-    qty_diff_pct = ((inv_item.quantity - po_item.quantity) / po_item.quantity) * 100.0
+    tolerance_source: Optional[str] = None,
+) -> Tuple[Optional[DiscrepancyItem], Optional[str]]:
+    """Checks invoice vs. PO open balance (or quantity) variance against configured tolerance."""
+    compare_qty = (
+        float(po_item.open_balance)
+        if getattr(po_item, "open_balance", None) is not None and float(po_item.open_balance or 0) > 0
+        else float(po_item.quantity)
+    )
+    if compare_qty <= 0:
+        return None, None
+    qty_diff_pct = ((inv_item.quantity - compare_qty) / compare_qty) * 100.0
+    if tolerance_source and tolerance_source.startswith("PO stated"):
+        tol_label = f"±{tolerance_pct:g}% PO tolerance (per PO note)"
+    elif tolerance_source:
+        tol_label = f"±{tolerance_pct:g}% PO tolerance ({tolerance_source})"
+    else:
+        tol_label = f"±{tolerance_pct:g}% PO tolerance"
     if abs(qty_diff_pct) <= tolerance_pct:
-        return None
+        return None, (
+            f"Line #{inv_item.line_no} quantity ({_fmt_qty(inv_item.quantity)} {inv_item.uom}) "
+            f"within {tol_label} of open balance {_fmt_qty(compare_qty)} ({qty_diff_pct:+.1f}%)"
+        )
 
-    if inv_item.quantity < po_item.quantity:
-        coverage_pct = (inv_item.quantity / po_item.quantity) * 100.0
+    if inv_item.quantity < compare_qty:
+        coverage_pct = (inv_item.quantity / compare_qty) * 100.0
         title = (
             f"Line #{inv_item.line_no}: Partial shipment: invoice covers "
             f"{coverage_pct:.0f}% of the open PO balance "
-            f"({_fmt_qty(inv_item.quantity)} of {_fmt_qty(po_item.quantity)} {inv_item.uom}, "
+            f"({_fmt_qty(inv_item.quantity)} of {_fmt_qty(compare_qty)} {inv_item.uom}, "
             f"{qty_diff_pct:+.1f}%)"
         )
         desc = "Confirm this is an intended partial or short shipment, or request a corrected invoice."
@@ -278,8 +335,8 @@ def _check_quantity_tolerance(
             f"Exceeds ±{tolerance_pct:g}% PO Tolerance"
         )
         desc = (
-            f"Invoice quantity ({inv_item.quantity:g} {inv_item.uom}) deviates from "
-            f"PO quantity ({po_item.quantity:g} {po_item.uom}) beyond allowed ±{tolerance_pct:g}% tolerance."
+            f"Invoice quantity ({_fmt_qty(inv_item.quantity)} {inv_item.uom}) deviates from "
+            f"open PO balance ({_fmt_qty(compare_qty)} {inv_item.uom}) beyond allowed ±{tolerance_pct:g}% tolerance."
         )
         impact = "Quantity variance outside the configured PO tolerance may need buyer review or an updated invoice."
         fix = "Approve as authorized split shipment variance or request supplier re-issue at permitted balance."
@@ -296,11 +353,15 @@ def _check_quantity_tolerance(
         impact=impact,
         fix=fix,
         source_doc_a="Buyer PO",
-        source_field_a=f"line_items[{idx}].quantity",
-        source_val_a=f"{po_item.quantity:g} {po_item.uom}",
+        source_field_a=(
+            f"line_items[{idx}].open_balance"
+            if getattr(po_item, "open_balance", None) is not None and float(po_item.open_balance or 0) > 0
+            else f"line_items[{idx}].quantity"
+        ),
+        source_val_a=f"{_fmt_qty(compare_qty)} {inv_item.uom}",
         source_doc_b="Commercial Invoice",
         source_field_b=f"line_items[{idx}].quantity",
-        source_val_b=f"{inv_item.quantity:g} {inv_item.uom}",
+        source_val_b=f"{_fmt_qty(inv_item.quantity)} {inv_item.uom}",
         highlight_cells=[f"po-open{inv_item.line_no}", f"inv-qty{inv_item.line_no}"],
         cells=[f"po-open{inv_item.line_no}", f"inv-qty{inv_item.line_no}"],
         locs=[["inv", "Commercial Invoice"], ["po", "Buyer PO"]],
@@ -308,7 +369,7 @@ def _check_quantity_tolerance(
             "Approve as authorized split/short shipment",
             "Request supplier correction if quantity was mis-keyed",
         ],
-    )
+    ), None
 
 
 def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem], List[str]]:
@@ -317,6 +378,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
     Returns (findings, passed_checks).
     """
     findings: List[DiscrepancyItem] = []
+    passed_checks: List[str] = []
     inv = packet.commercial_invoice
     pl = packet.packing_list
     po = packet.buyer_po
@@ -370,6 +432,10 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 ],
             )
         )
+    else:
+        passed_checks.append(
+            "Mandatory cargo declarations present (cartons, net weight, gross weight, and line items)"
+        )
 
     # Check 0b: Header vs. Line Sum Arithmetic
     if len(inv.line_items) > 0:
@@ -408,17 +474,36 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     ],
                 )
             )
+        else:
+            passed_checks.append(
+                f"Invoice header total (${inv.total_invoice_value_usd:,.2f}) equals sum of line totals"
+            )
 
     # =========================================================================
     # TIER 1: DETERMINISTIC CONFLICTS (Internal Math & Invoice <-> Packing List)
     # =========================================================================
 
     # 1. RULE-D01-CARTON-SYNC (CRITICAL)
+    line_carton_diffs: List[str] = []
+    for inv_item in inv.line_items:
+        matched_pl = _match_pl_line_to_inv(inv_item, pl.items)
+        if (
+            matched_pl is not None
+            and inv_item.carton_count is not None
+            and inv_item.carton_count > 0
+            and matched_pl.carton_count > 0
+            and int(inv_item.carton_count) != int(matched_pl.carton_count)
+        ):
+            line_carton_diffs.append(
+                f"Line #{inv_item.line_no}: Inv {inv_item.carton_count} vs PL {matched_pl.carton_count}"
+            )
+
     if inv.total_cartons_declared != pl.total_cartons:
         diff = abs(inv.total_cartons_declared - pl.total_cartons)
+        line_note = f" Per-line mismatch: {'; '.join(line_carton_diffs)}." if line_carton_diffs else ""
         desc = (
             f"Commercial Invoice declares {inv.total_cartons_declared} cartons, "
-            f"but Packing List totals {pl.total_cartons} cartons ({diff} carton variance). "
+            f"but Packing List totals {pl.total_cartons} cartons ({diff} carton variance).{line_note} "
             "Both documents should align before shipping documents and entry summaries are prepared."
         )
         findings.append(
@@ -435,7 +520,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 fix="Regenerate invoice or packing list in exporter ERP so total carton count is identical.",
                 source_doc_a="Commercial Invoice",
                 source_field_a="total_cartons_declared",
-                source_val_a=f"{inv.total_cartons_declared} CTNS",
+                source_val_a=f"{inv.total_cartons_declared} CTNS" + (f" ({line_carton_diffs[0]})" if line_carton_diffs else ""),
                 source_doc_b="Packing List",
                 source_field_b="total_cartons",
                 source_val_b=f"{pl.total_cartons} CTNS",
@@ -448,56 +533,52 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 ],
             )
         )
+    else:
+        passed_checks.append(
+            f"Carton parity verified: {inv.total_cartons_declared} CTNS on Invoice equals Packing List"
+        )
 
-    # 2. RULE-D02-WEIGHT-PHYSICS (CRITICAL)
-    inverted_pl_items = [
-        item for item in pl.items
-        if item.net_weight_kg >= item.gross_weight_kg
-    ]
-    inverted_inv_items = [
-        item for item in inv.line_items
-        if item.net_weight_kg is not None
-        and item.gross_weight_kg is not None
-        and (item.net_weight_kg > 0 or item.gross_weight_kg > 0)
-        and item.net_weight_kg >= item.gross_weight_kg
-    ]
-    header_pl_inverted = pl.total_net_weight_kg >= pl.total_gross_weight_kg
-    header_inv_inverted = inv.total_net_weight_kg >= inv.total_gross_weight_kg
+    # 2. RULE-D02-WEIGHT-PHYSICS (CRITICAL) & RULE-D02B-WEIGHT-EQUALITY (ADVISORY)
+    weight_inv_emitted = False
+    weight_eq_sev = config.get_weight_equality_severity()
 
-    if inverted_pl_items or inverted_inv_items:
-        is_pl = bool(inverted_pl_items)
-        first = inverted_pl_items[0] if is_pl else inverted_inv_items[0]
-        doc_label = "Packing List" if is_pl else "Commercial Invoice"
-        line_num = first.line_no
-        item_desc = first.description
-        net_val = float(first.net_weight_kg or 0.0)
-        gross_val = float(first.gross_weight_kg or 0.0)
+    def _emit_line_weight_inversion(
+        doc_code: str,
+        doc_label: str,
+        line_num: int,
+        item_desc: str,
+        net_val: float,
+        gross_val: float,
+        hdr_net: float,
+        hdr_gross: float,
+    ) -> None:
+        nonlocal weight_inv_emitted
         diff = net_val - gross_val
-        hdr_net = pl.total_net_weight_kg if is_pl else inv.total_net_weight_kg
-        hdr_gross = pl.total_gross_weight_kg if is_pl else inv.total_gross_weight_kg
-
+        finding_id = "DISC-WEIGHT-INV" if not weight_inv_emitted else f"DISC-WEIGHT-INV-{doc_code}-{line_num}"
+        weight_inv_emitted = True
         desc = (
             f"Line #{line_num} ({item_desc}): Inverted weights declared on {doc_label} — "
             f"Net Weight ({net_val:.1f} kg) exceeds Gross Weight ({gross_val:.1f} kg) by {diff:.1f} kg. "
             f"Net cargo weight cannot physically exceed carton gross weight. "
             f"(Total header weights: Net {hdr_net:.1f} kg vs Gross {hdr_gross:.1f} kg)."
         )
-        title = f"Line #{line_num}: Physical Weight Inversion (Net {net_val:.1f} kg > Gross {gross_val:.1f} kg)"
-        fix = f"Re-scale Line #{line_num} cartons and swap inverted Net ({net_val:.1f} kg) vs Gross ({gross_val:.1f} kg) weights."
-        cells = [f"pl-net{line_num}", f"pl-gross{line_num}", f"inv-net{line_num}", f"inv-gross{line_num}"]
-
+        cells = (
+            [f"pl-net{line_num}", f"pl-gross{line_num}", f"inv-net{line_num}", f"inv-gross{line_num}"]
+            if doc_code == "PL"
+            else [f"inv-net{line_num}", f"inv-gross{line_num}", f"pl-net{line_num}", f"pl-gross{line_num}"]
+        )
         findings.append(
             DiscrepancyItem(
-                id="DISC-WEIGHT-INV",
+                id=finding_id,
                 rule_id="RULE-D02-WEIGHT-PHYSICS",
                 category="DETERMINISTIC_CONFLICT",
                 severity="CRITICAL",
                 sev="crit",
-                title=title,
+                title=f"Line #{line_num} ({doc_label}): Physical Weight Inversion (Net {net_val:.1f} kg > Gross {gross_val:.1f} kg)",
                 description=desc,
                 body=desc,
                 impact="Net weight above gross weight is physically impossible and usually signals a data-entry error. It can cause rework or delays.",
-                fix=fix,
+                fix=f"Re-scale Line #{line_num} cartons and swap inverted Net ({net_val:.1f} kg) vs Gross ({gross_val:.1f} kg) weights.",
                 source_doc_a=doc_label,
                 source_field_a=f"Line #{line_num} Net Weight",
                 source_val_a=f"{net_val:.1f} KG",
@@ -506,52 +587,163 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 source_val_b=f"{gross_val:.1f} KG",
                 highlight_cells=cells,
                 cells=cells,
-                locs=[["pl", "Packing List"], ["inv", "Commercial Invoice"]] if is_pl else [["inv", "Commercial Invoice"], ["pl", "Packing List"]],
+                locs=[["pl", "Packing List"], ["inv", "Commercial Invoice"]] if doc_code == "PL" else [["inv", "Commercial Invoice"], ["pl", "Packing List"]],
                 recommended_actions=[
                     f"Correct Line #{line_num} Net ({net_val:.1f} kg) and Gross ({gross_val:.1f} kg) weights in {doc_label}",
                     "Perform certified scale weighment before port gate-in",
                 ],
             )
         )
-    elif header_pl_inverted or header_inv_inverted:
-        doc_name = "Packing List" if header_pl_inverted else "Commercial Invoice"
-        net_wt = pl.total_net_weight_kg if header_pl_inverted else inv.total_net_weight_kg
-        gross_wt = pl.total_gross_weight_kg if header_pl_inverted else inv.total_gross_weight_kg
-        diff = net_wt - gross_wt
-        desc = (
-            f"{doc_name} Total Net Weight ({net_wt:.1f} kg) is greater than or equal to "
-            f"Total Gross Weight ({gross_wt:.1f} kg) by {diff:.1f} kg. Net cargo weight cannot exceed gross weight."
-        )
-        title = f"Total Weight Inversion (Net {net_wt:.1f} kg >= Gross {gross_wt:.1f} kg)"
-        fix = f"Re-scale shipment cartons and swap inverted Net ({net_wt:.1f} kg) vs Gross ({gross_wt:.1f} kg) weights."
-        cells = ["pl-net-wt", "pl-gross-wt", "inv-net", "inv-gross"]
 
+    def _emit_line_weight_equality(
+        doc_code: str,
+        doc_label: str,
+        line_num: int,
+        item_desc: str,
+        net_val: float,
+    ) -> None:
+        desc_eq = (
+            f"Line #{line_num} ({item_desc}) on {doc_label} declares equal Net and Gross weight ({net_val:.1f} kg). "
+            "Equal net and gross weight is unusual; tare packaging typically adds weight."
+        )
+        prefix = "pl" if doc_code == "PL" else "inv"
+        cells = [f"{prefix}-net{line_num}", f"{prefix}-gross{line_num}"]
         findings.append(
             DiscrepancyItem(
-                id="DISC-WEIGHT-INV",
-                rule_id="RULE-D02-WEIGHT-PHYSICS",
-                category="DETERMINISTIC_CONFLICT",
-                severity="CRITICAL",
-                sev="crit",
-                title=title,
-                description=desc,
-                body=desc,
-                impact="Net weight above gross weight is physically impossible and usually signals a data-entry error. It can cause rework or delays.",
-                fix=fix,
-                source_doc_a=doc_name,
-                source_field_a="total_net_weight_kg",
-                source_val_a=f"{net_wt:.1f} KG",
-                source_doc_b=doc_name,
-                source_field_b="total_gross_weight_kg",
-                source_val_b=f"{gross_wt:.1f} KG",
+                id=f"DISC-WEIGHT-EQUAL-{doc_code}-{line_num}",
+                rule_id="RULE-D02B-WEIGHT-EQUALITY",
+                category="COMPLIANCE_ADVISORY",
+                severity=weight_eq_sev,
+                sev=_sev_short(weight_eq_sev),
+                title=f"Line #{line_num} ({doc_label}): Equal Net & Gross Weight ({net_val:.1f} kg)",
+                description=desc_eq,
+                body=desc_eq,
+                impact="Equal net and gross weights can indicate omitted carton tare weight; confirming scale weights before loading avoids carrier questions.",
+                fix=f"Verify tare carton weight for Line #{line_num} on {doc_label} and update Gross Weight if packaging tare was omitted.",
+                source_doc_a=doc_label,
+                source_field_a=f"Line #{line_num} Net Weight",
+                source_val_a=f"{net_val:.1f} KG",
+                source_doc_b=doc_label,
+                source_field_b=f"Line #{line_num} Gross Weight",
+                source_val_b=f"{net_val:.1f} KG",
                 highlight_cells=cells,
                 cells=cells,
-                locs=[["pl", "Packing List"], ["inv", "Commercial Invoice"]],
+                locs=[["pl" if doc_code == "PL" else "inv", doc_label]],
                 recommended_actions=[
-                    "Swap inverted Net/Gross weight header totals",
-                    "Perform certified scale weighment before port gate-in",
+                    f"Confirm packaging tare weight for Line #{line_num} on {doc_label}",
                 ],
             )
+        )
+
+    pl_has_line_issue = False
+    for item in pl.items:
+        net_val = float(item.net_weight_kg or 0.0)
+        gross_val = float(item.gross_weight_kg or 0.0)
+        if net_val > gross_val:
+            pl_has_line_issue = True
+            _emit_line_weight_inversion(
+                "PL", "Packing List", item.line_no, item.description,
+                net_val, gross_val, pl.total_net_weight_kg, pl.total_gross_weight_kg,
+            )
+        elif gross_val > 0 and abs(net_val - gross_val) <= 1e-6:
+            pl_has_line_issue = True
+            _emit_line_weight_equality("PL", "Packing List", item.line_no, item.description, net_val)
+
+    inv_has_line_issue = False
+    for item in inv.line_items:
+        if item.net_weight_kg is None or item.gross_weight_kg is None:
+            continue
+        net_val = float(item.net_weight_kg)
+        gross_val = float(item.gross_weight_kg)
+        if net_val <= 0 and gross_val <= 0:
+            continue
+        if net_val > gross_val:
+            inv_has_line_issue = True
+            _emit_line_weight_inversion(
+                "INV", "Commercial Invoice", item.line_no, item.description,
+                net_val, gross_val, inv.total_net_weight_kg, inv.total_gross_weight_kg,
+            )
+        elif gross_val > 0 and abs(net_val - gross_val) <= 1e-6:
+            inv_has_line_issue = True
+            _emit_line_weight_equality("INV", "Commercial Invoice", item.line_no, item.description, net_val)
+
+    for doc_code, doc_name, net_wt, gross_wt, has_line_issue in (
+        ("PL", "Packing List", pl.total_net_weight_kg, pl.total_gross_weight_kg, pl_has_line_issue),
+        ("INV", "Commercial Invoice", inv.total_net_weight_kg, inv.total_gross_weight_kg, inv_has_line_issue),
+    ):
+        if has_line_issue:
+            continue
+        if net_wt > gross_wt:
+            finding_id = "DISC-WEIGHT-INV" if not weight_inv_emitted else f"DISC-WEIGHT-INV-{doc_code}-HDR"
+            weight_inv_emitted = True
+            diff = net_wt - gross_wt
+            desc = (
+                f"{doc_name} Total Net Weight ({net_wt:.1f} kg) exceeds "
+                f"Total Gross Weight ({gross_wt:.1f} kg) by {diff:.1f} kg. Net cargo weight cannot exceed gross weight."
+            )
+            title = f"{doc_name}: Total Weight Inversion (Net {net_wt:.1f} kg > Gross {gross_wt:.1f} kg)"
+            fix = f"Re-scale shipment cartons and swap inverted Net ({net_wt:.1f} kg) vs Gross ({gross_wt:.1f} kg) weights."
+            cells = ["pl-net-wt", "pl-gross-wt", "inv-net", "inv-gross"]
+            findings.append(
+                DiscrepancyItem(
+                    id=finding_id,
+                    rule_id="RULE-D02-WEIGHT-PHYSICS",
+                    category="DETERMINISTIC_CONFLICT",
+                    severity="CRITICAL",
+                    sev="crit",
+                    title=title,
+                    description=desc,
+                    body=desc,
+                    impact="Net weight above gross weight is physically impossible and usually signals a data-entry error. It can cause rework or delays.",
+                    fix=fix,
+                    source_doc_a=doc_name,
+                    source_field_a="total_net_weight_kg",
+                    source_val_a=f"{net_wt:.1f} KG",
+                    source_doc_b=doc_name,
+                    source_field_b="total_gross_weight_kg",
+                    source_val_b=f"{gross_wt:.1f} KG",
+                    highlight_cells=cells,
+                    cells=cells,
+                    locs=[["pl", "Packing List"], ["inv", "Commercial Invoice"]],
+                    recommended_actions=[
+                        "Swap inverted Net/Gross weight header totals",
+                        "Perform certified scale weighment before port gate-in",
+                    ],
+                )
+            )
+        elif gross_wt > 0 and abs(net_wt - gross_wt) <= 1e-6:
+            desc_eq = (
+                f"{doc_name} declares equal Total Net and Gross weight ({net_wt:.1f} kg). "
+                "Equal net and gross weight is unusual; tare packaging typically adds weight."
+            )
+            findings.append(
+                DiscrepancyItem(
+                    id=f"DISC-WEIGHT-EQUAL-{doc_code}-HDR",
+                    rule_id="RULE-D02B-WEIGHT-EQUALITY",
+                    category="COMPLIANCE_ADVISORY",
+                    severity=weight_eq_sev,
+                    sev=_sev_short(weight_eq_sev),
+                    title=f"{doc_name}: Equal Total Net & Gross Weight ({net_wt:.1f} kg)",
+                    description=desc_eq,
+                    body=desc_eq,
+                    impact="Equal net and gross weights can indicate omitted carton tare weight.",
+                    fix=f"Confirm total tare weight on {doc_name}.",
+                    source_doc_a=doc_name,
+                    source_field_a="total_net_weight_kg",
+                    source_val_a=f"{net_wt:.1f} KG",
+                    source_doc_b=doc_name,
+                    source_field_b="total_gross_weight_kg",
+                    source_val_b=f"{gross_wt:.1f} KG",
+                    highlight_cells=["pl-net-wt", "pl-gross-wt"] if doc_code == "PL" else ["inv-net", "inv-gross"],
+                    cells=["pl-net-wt", "pl-gross-wt"] if doc_code == "PL" else ["inv-net", "inv-gross"],
+                    locs=[["pl" if doc_code == "PL" else "inv", doc_name]],
+                    recommended_actions=[f"Verify tare weight on {doc_name}"],
+                )
+            )
+
+    if not weight_inv_emitted and pl.total_net_weight_kg < pl.total_gross_weight_kg:
+        passed_checks.append(
+            f"Weight physics verified: Net ({pl.total_net_weight_kg:.1f} kg) < Gross ({pl.total_gross_weight_kg:.1f} kg)"
         )
 
     # 3. RULE-D03-GROSS-WT-SYNC (WARNING)
@@ -587,41 +779,178 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
             )
         )
 
+    # 3b. RULE-D07-WEIGHT-XDOC (CRITICAL) — Cross-document line & header net/gross parity
+    wt_tol = config.get_weight_xdoc_epsilon_kg()
+    wt_xdoc_sev = config.get_weight_xdoc_severity()
+    wt_diffs: List[str] = []
+    wt_cells: List[str] = []
+
+    for inv_item in inv.line_items:
+        matched_pl = _match_pl_line_to_inv(inv_item, pl.items)
+        if matched_pl is None:
+            continue
+        if (
+            inv_item.net_weight_kg is not None
+            and matched_pl.net_weight_kg is not None
+            and abs(inv_item.net_weight_kg - matched_pl.net_weight_kg) > wt_tol
+        ):
+            wt_diffs.append(
+                f"Line #{inv_item.line_no} net weight: Invoice {inv_item.net_weight_kg:.1f} kg vs Packing List {matched_pl.net_weight_kg:.1f} kg"
+            )
+            wt_cells.extend([f"inv-net{inv_item.line_no}", f"pl-net{matched_pl.line_no}"])
+        if (
+            inv_item.gross_weight_kg is not None
+            and matched_pl.gross_weight_kg is not None
+            and abs(inv_item.gross_weight_kg - matched_pl.gross_weight_kg) > wt_tol
+        ):
+            wt_diffs.append(
+                f"Line #{inv_item.line_no} gross weight: Invoice {inv_item.gross_weight_kg:.1f} kg vs Packing List {matched_pl.gross_weight_kg:.1f} kg"
+            )
+            wt_cells.extend([f"inv-gross{inv_item.line_no}", f"pl-gross{matched_pl.line_no}"])
+
+    hdr_net_diff = abs(inv.total_net_weight_kg - pl.total_net_weight_kg)
+    if hdr_net_diff > wt_tol:
+        wt_diffs.append(
+            f"Total net weight: Invoice {inv.total_net_weight_kg:,.1f} kg vs Packing List {pl.total_net_weight_kg:,.1f} kg"
+        )
+        wt_cells.extend(["inv-net", "pl-net-wt"])
+    hdr_gross_diff = abs(inv.total_gross_weight_kg - pl.total_gross_weight_kg)
+    if hdr_gross_diff > wt_tol:
+        wt_diffs.append(
+            f"Total gross weight: Invoice {inv.total_gross_weight_kg:,.1f} kg vs Packing List {pl.total_gross_weight_kg:,.1f} kg"
+        )
+        wt_cells.extend(["inv-gross-wt", "pl-gross-wt"])
+
+    if wt_diffs:
+        gross_note = (
+            f" Total gross weights match at {inv.total_gross_weight_kg:,.1f} kg."
+            if hdr_gross_diff <= wt_tol and inv.total_gross_weight_kg > 0
+            else ""
+        )
+        desc_xdoc = (
+            "Cross-document weight mismatch between Commercial Invoice and Packing List: "
+            + "; ".join(wt_diffs)
+            + "."
+            + gross_note
+        )
+        dedup_cells = list(dict.fromkeys(wt_cells))
+        findings.append(
+            DiscrepancyItem(
+                id="DISC-WEIGHT-XDOC",
+                rule_id="RULE-D07-WEIGHT-XDOC",
+                category="DETERMINISTIC_CONFLICT",
+                severity=wt_xdoc_sev,
+                sev=_sev_short(wt_xdoc_sev),
+                title="Cross-Document Weight Mismatch (Invoice vs. Packing List)",
+                description=desc_xdoc,
+                body=desc_xdoc,
+                impact="Mismatched net or gross weights between Commercial Invoice and Packing List can cause bill-of-lading rework, VGM questions, or clearance delays.",
+                fix="Reconcile per-line and total net/gross weights between Commercial Invoice and Packing List against certified scale records.",
+                source_doc_a="Commercial Invoice",
+                source_field_a="weights",
+                source_val_a=f"Net {inv.total_net_weight_kg:,.1f} kg / Gross {inv.total_gross_weight_kg:,.1f} kg",
+                source_doc_b="Packing List",
+                source_field_b="weights",
+                source_val_b=f"Net {pl.total_net_weight_kg:,.1f} kg / Gross {pl.total_gross_weight_kg:,.1f} kg",
+                highlight_cells=dedup_cells,
+                cells=dedup_cells,
+                locs=[["inv", "Commercial Invoice"], ["pl", "Packing List"]],
+                recommended_actions=[
+                    "Reconcile per-line and header net/gross weights between Invoice and Packing List",
+                ],
+            )
+        )
+    else:
+        passed_checks.append(
+            "Cross-document weights reconciled: Invoice and Packing List line and total weights match"
+        )
+
     # 4. RULE-D04-UOM-CONSISTENCY (CRITICAL)
+    uom_conflict_found = False
     for idx, inv_item in enumerate(inv.line_items):
-        if idx < len(pl.items):
-            pl_item = pl.items[idx]
-            if inv_item.uom.upper() != pl_item.uom.upper():
-                desc = (
-                    f"Invoice bills Line #{inv_item.line_no} in '{inv_item.uom}', "
-                    f"while Packing List declares '{pl_item.uom}'."
+        pl_item = _match_pl_line_to_inv(inv_item, pl.items)
+        if pl_item is not None and inv_item.uom.upper() != pl_item.uom.upper():
+            uom_conflict_found = True
+            desc = (
+                f"Invoice bills Line #{inv_item.line_no} in '{inv_item.uom}', "
+                f"while Packing List declares '{pl_item.uom}'."
+            )
+            findings.append(
+                DiscrepancyItem(
+                    id=f"DISC-UOM-{inv_item.line_no}",
+                    rule_id="RULE-D04-UOM-CONSISTENCY",
+                    category="DETERMINISTIC_CONFLICT",
+                    severity="CRITICAL",
+                    sev="crit",
+                    title=f"Line #{inv_item.line_no}: UOM Conflict ({inv_item.uom} vs. {pl_item.uom})",
+                    description=desc,
+                    body=desc,
+                    impact="Unit of measure conflicts can cause quantity reconciliation errors, document rework, or delays.",
+                    fix="Standardize billing unit of measure between invoice and packing list.",
+                    source_doc_a="Commercial Invoice",
+                    source_field_a=f"line_items[{idx}].uom",
+                    source_val_a=f"{inv_item.quantity:g} {inv_item.uom}",
+                    source_doc_b="Packing List",
+                    source_field_b=f"items[{pl_item.line_no - 1}].uom",
+                    source_val_b=f"{pl_item.total_quantity:g} {pl_item.uom}",
+                    highlight_cells=[f"inv-qty{inv_item.line_no}", f"pl-qty{pl_item.line_no}"],
+                    cells=[f"inv-qty{inv_item.line_no}", f"pl-qty{pl_item.line_no}"],
+                    locs=[["inv", "Commercial Invoice"], ["pl", "Packing List"]],
+                    recommended_actions=[
+                        "Standardize unit of measure across Invoice and Packing List",
+                    ],
                 )
-                findings.append(
-                    DiscrepancyItem(
-                        id=f"DISC-UOM-{inv_item.line_no}",
-                        rule_id="RULE-D04-UOM-CONSISTENCY",
-                        category="DETERMINISTIC_CONFLICT",
-                        severity="CRITICAL",
-                        sev="crit",
-                        title=f"Line #{inv_item.line_no}: UOM Conflict ({inv_item.uom} vs. {pl_item.uom})",
-                        description=desc,
-                        body=desc,
-                        impact="Unit of measure conflicts can cause quantity reconciliation errors, document rework, or delays.",
-                        fix="Standardize billing unit of measure between invoice and packing list.",
-                        source_doc_a="Commercial Invoice",
-                        source_field_a=f"line_items[{idx}].uom",
-                        source_val_a=f"{inv_item.quantity:g} {inv_item.uom}",
-                        source_doc_b="Packing List",
-                        source_field_b=f"items[{idx}].uom",
-                        source_val_b=f"{pl_item.total_quantity:g} {pl_item.uom}",
-                        highlight_cells=[f"inv-qty{inv_item.line_no}", f"pl-qty{inv_item.line_no}"],
-                        cells=[f"inv-qty{inv_item.line_no}", f"pl-qty{inv_item.line_no}"],
-                        locs=[["inv", "Commercial Invoice"], ["pl", "Packing List"]],
-                        recommended_actions=[
-                            "Standardize unit of measure across Invoice and Packing List",
-                        ],
-                    )
-                )
+            )
+    if not uom_conflict_found and inv.line_items and pl.items:
+        passed_checks.append("Unit of measure (UOM) consistent across Invoice and Packing List")
+
+    # 4b. RULE-C09-PL-NO-LINE-QTY (ADVISORY) — Packing list carton lines missing piece counts
+    noqty_lines = [
+        str(it.line_no)
+        for it in pl.items
+        if it.carton_count > 0
+        and it.total_quantity <= 0
+        and (getattr(it, "pcs_per_carton", None) or 0) <= 0
+        and not (getattr(it, "carton_allocations", None) or [])
+    ]
+    if noqty_lines:
+        pl_noqty_sev = config.get_pl_no_qty_severity()
+        inv_total_pcs = sum(float(l.quantity or 0) for l in inv.line_items)
+        line_refs = ", ".join(f"#{ln}" for ln in noqty_lines)
+        desc_noqty = (
+            f"Packing List lines {line_refs} declare carton counts ({pl.total_cartons} CTNS total) "
+            f"without per-line piece quantities; line-level piece counts cannot be cross-checked "
+            f"against the Commercial Invoice ({_fmt_qty(inv_total_pcs)} PCS billed)."
+        )
+        noqty_cells = [f"pl-qty{ln}" for ln in noqty_lines]
+        findings.append(
+            DiscrepancyItem(
+                id="DISC-PL-NOQTY",
+                rule_id="RULE-C09-PL-NO-LINE-QTY",
+                category="COMPLIANCE_ADVISORY",
+                severity=pl_noqty_sev,
+                sev=_sev_short(pl_noqty_sev),
+                title="Packing List Declares Carton Totals Without Per-Line Piece Counts",
+                description=desc_noqty,
+                body=desc_noqty,
+                impact="When a packing list omits per-line piece counts, broker or warehouse teams cannot verify unit counts per line against the invoice from document fields alone.",
+                fix="Add pieces per carton or total pieces per line on the Packing List if required by your buyer or broker.",
+                source_doc_a="Commercial Invoice",
+                source_field_a="total_quantity",
+                source_val_a=f"{_fmt_qty(inv_total_pcs)} PCS across {len(inv.line_items)} lines",
+                source_doc_b="Packing List",
+                source_field_b="items.total_quantity",
+                source_val_b="Not itemized (carton counts only)",
+                highlight_cells=noqty_cells,
+                cells=noqty_cells,
+                locs=[["pl", "Packing List"], ["inv", "Commercial Invoice"]],
+                recommended_actions=[
+                    "Confirm piece counts per carton against warehouse tally before shipping",
+                ],
+            )
+        )
+    elif pl.items:
+        passed_checks.append("Packing List per-line piece counts declared for all carton groups")
 
     # 5. RULE-D05-LINE-TOTAL-ARITHMETIC (CRITICAL)
     for idx, inv_item in enumerate(inv.line_items):
@@ -904,27 +1233,59 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     )
                 )
             else:
-                qty_disc = _check_quantity_tolerance(
+                tol_source = getattr(po, "quantity_tolerance_source", None)
+                qty_disc, qty_pass = _check_quantity_tolerance(
                     inv_item=inv_item,
                     po_item=po_item,
                     tolerance_pct=po.quantity_tolerance_pct,
                     idx=idx,
+                    tolerance_source=tol_source,
                 )
                 if qty_disc is not None:
                     has_qty_finding = True
                     findings.append(qty_disc)
+                elif qty_pass:
+                    passed_checks.append(qty_pass)
 
-            # B3. RULE-V06-LINE-TOTAL-VS-PO (when line math is valid and invoice line value exceeds approved PO line value)
+            if not has_price_finding and abs(price_diff) < 0.005:
+                passed_checks.append(
+                    f"Line #{inv_item.line_no} unit price (${inv_item.unit_price_usd:.2f}/{inv_item.uom}) matches Buyer PO"
+                )
+
+            # A6 / B3. RULE-V06-LINE-TOTAL-VS-PO (compares against open line value or expected value at PO rate)
             calc_line_total = round(inv_item.quantity * inv_item.unit_price_usd, 2)
             math_valid = abs(calc_line_total - inv_item.total_usd) <= 0.05
-            if math_valid and po_item.total_usd > 0 and inv_item.total_usd > po_item.total_usd + 0.05:
-                val_diff = inv_item.total_usd - po_item.total_usd
-                val_pct = (val_diff / po_item.total_usd) * 100.0
+            open_line_val = getattr(po_item, "open_line_value_usd", None)
+            if open_line_val is not None and float(open_line_val) > 0:
+                po_baseline_total = float(open_line_val)
+            elif getattr(po_item, "open_balance", None) is not None and float(po_item.open_balance or 0) > 0:
+                po_baseline_total = round(float(po_item.open_balance) * po_item.unit_price_usd, 2)
+            else:
+                po_baseline_total = float(po_item.total_usd)
+            expected_val_at_po_rate = round(inv_item.quantity * po_item.unit_price_usd, 2)
+            exceeds_without_valid_qty = (
+                has_price_finding
+                or has_qty_finding
+                or abs(inv_item.total_usd - expected_val_at_po_rate) > 0.05
+            )
+            if (
+                math_valid
+                and po_baseline_total > 0
+                and inv_item.total_usd > po_baseline_total + 0.05
+                and exceeds_without_valid_qty
+            ):
+                val_diff = inv_item.total_usd - po_baseline_total
+                val_pct = (val_diff / po_baseline_total) * 100.0
                 val_sev = config.get_total_value_variance_severity()
                 base_tot = getattr(po_item, "base_total_usd", None)
                 base_note = (
                     f" Base PO line value was ${base_tot:,.2f}."
-                    if base_tot is not None and abs(base_tot - po_item.total_usd) >= 0.05
+                    if base_tot is not None and abs(base_tot - po_baseline_total) >= 0.05
+                    else ""
+                )
+                exp_note = (
+                    f" Expected value at approved PO unit rate (${po_item.unit_price_usd:.2f} × {_fmt_qty(inv_item.quantity)}) is ${expected_val_at_po_rate:,.2f}."
+                    if abs(expected_val_at_po_rate - po_baseline_total) >= 0.05
                     else ""
                 )
                 if has_price_finding and has_qty_finding:
@@ -937,7 +1298,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                         "resolving unit price and quantity reconciles line total."
                     )
                 elif has_price_finding or has_qty_finding:
-                    derived_suffix = " — derived from variance above"
+                    derived_suffix = " — derived from the price/quantity variance above" if has_price_finding else " — derived from variance above"
                     derived_prefix = "Derived from the line variance above: "
                     derived_impact = (
                         "Derived consequence of the line variance above and may require buyer commercial approval."
@@ -950,8 +1311,8 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     )
                 desc_val = (
                     f"{derived_prefix}Invoice line #{inv_item.line_no} total is ${inv_item.total_usd:,.2f} vs. "
-                    f"approved PO line value ${po_item.total_usd:,.2f} (+${val_diff:,.2f}, +{val_pct:.1f}%)."
-                    f"{base_note}"
+                    f"approved PO open line value ${po_baseline_total:,.2f} (+${val_diff:,.2f}, +{val_pct:.1f}%)."
+                    f"{exp_note}{base_note}"
                 )
                 findings.append(
                     DiscrepancyItem(
@@ -967,7 +1328,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                         fix="Reconcile invoice rate/quantity to approved PO commitment or record buyer sign-off for the increased total value.",
                         source_doc_a="Buyer PO",
                         source_field_a=f"line_items[{idx}].total_usd",
-                        source_val_a=f"${po_item.total_usd:,.2f}",
+                        source_val_a=f"${po_baseline_total:,.2f}",
                         source_doc_b="Commercial Invoice",
                         source_field_b=f"line_items[{idx}].total_usd",
                         source_val_b=f"${inv_item.total_usd:,.2f}",
@@ -1024,6 +1385,10 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                             "Treat as informational and confirm final HTS classification with your licensed US Customs Broker",
                         ],
                     )
+                )
+            elif inv_hsn_root and po_hts_root:
+                passed_checks.append(
+                    f"Line #{inv_item.line_no} 6-digit HS root aligns ({inv_hsn_root})"
                 )
 
         # A3 Header Total Fallback when any invoice line was unmatched
@@ -1481,19 +1846,11 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
     if evidence_pool:
         _attach_evidence_to_findings(findings, evidence_pool)
 
-    # Compile Passed Checks (no invented ports)
-    passed_checks: List[str] = []
-    if inv.total_cartons_declared == pl.total_cartons:
-        passed_checks.append(
-            f"Carton parity verified: {inv.total_cartons_declared} CTNS on Invoice equals Packing List"
-        )
-    if (
-        pl.total_net_weight_kg < pl.total_gross_weight_kg
-        and not any(d.id == "DISC-WEIGHT-INV" for d in findings)
-    ):
-        passed_checks.append(
-            f"Weight physics verified: Net ({pl.total_net_weight_kg:.1f} kg) < Gross ({pl.total_gross_weight_kg:.1f} kg)"
-        )
+    # Compile Passed Checks (rule-driven, no invented facts)
+    if not any(d.id.startswith("DISC-MATH") for d in findings) and inv.line_items:
+        passed_checks.append("Commercial Invoice line arithmetic (Qty × Rate = Total) verified")
+    if not any(d.id == "DISC-LUT-ARN" for d in findings) and inv.export_tax_route == "LUT_BOND" and inv.lut_arn_number:
+        passed_checks.append(f"Export GST LUT/Bond ARN declared: {inv.lut_arn_number}")
     if po:
         po_curr = (getattr(po, "currency", None) or "").upper().strip()
         inv_curr = (getattr(inv, "currency", None) or "").upper().strip()
@@ -1510,7 +1867,8 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
     if pol_val:
         passed_checks.append(f"Port of loading declared: {pol_val}")
 
-    return findings, passed_checks
+    dedup_passed = list(dict.fromkeys(passed_checks))
+    return findings, dedup_passed
 
 
 def _attach_evidence_to_findings(
@@ -1528,9 +1886,10 @@ def _attach_evidence_to_findings(
         "RULE-D04": ("uom", "rate"),
         "RULE-D05": ("line_total", "rate", "total"),
         "RULE-D06": ("total", "rate"),
+        "RULE-D07": ("weight", "net_wt", "gross_wt"),
         "RULE-C00": ("part_number", "desc", "rate"),
         "RULE-V01": ("rate", "price", "amend"),
-        "RULE-V02": ("qty", "quantity", "rate"),
+        "RULE-V02": ("qty", "quantity", "rate", "tolerance"),
         "RULE-V03": ("incoterm",),
         "RULE-V04": ("currency",),
         "RULE-V05": ("qty", "quantity", "overship", "amend", "rate"),
@@ -1544,6 +1903,7 @@ def _attach_evidence_to_findings(
         "RULE-C06": ("freight", "incoterm"),
         "RULE-C07": ("required_doc", "documents"),
         "RULE-C08": ("legacy", "copied"),
+        "RULE-C09": ("carton", "ctns", "qty"),
     }
     for f in findings:
         matched: List[EvidenceSnippet] = []

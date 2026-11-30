@@ -546,7 +546,7 @@ async def audit(
                 detail="Unable to process uploaded PDF documents right now. Please verify the PDFs are readable and retry.",
             ) from exc
 
-    # Generate dynamic shipment ID for newly uploaded packet
+    # Generate PortGate system tracking ID (separate from extracted document shipment_ref)
     po_num = extracted.metadata.po_number or "PO"
     inv_num = extracted.metadata.invoice_no or "INV"
     dyn_num = (abs(hash(f"{po_num}:{inv_num}:{secrets.token_hex(2)}")) % 9000) + 1000
@@ -555,7 +555,8 @@ async def audit(
     packet = extracted_to_shipment_packet(
         extracted,
         tolerance_pct=tolerance_pct,
-        shipment_id=dynamic_shipment_id,
+        portgate_id=dynamic_shipment_id,
+        is_demo_fixture=bool(mock),
     )
 
     # Run deterministic compliance engine
@@ -715,7 +716,12 @@ async def re_audit(
     )
 
     if is_sample:
-        logger.info("Sample/simulated revision triggered for session %s: applying clean revised packet", session_key)
+        if not (getattr(existing_audit.packet, "is_demo_fixture", False) or getattr(existing_audit, "is_demo_fixture", False)):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Simulated supplier revision is only allowed for seeded demo fixtures.",
+            )
+        logger.info("Sample/simulated revision triggered for demo session %s: applying golden revised packet", session_key)
         updated_packet = build_mock_revised_packet(existing_audit.packet)
     else:
         if not config.is_demo_uploads_enabled():
@@ -739,7 +745,8 @@ async def re_audit(
             updated_packet = extracted_to_shipment_packet(
                 extracted,
                 tolerance_pct=tolerance_pct,
-                shipment_id=existing_audit.packet.shipment_id,
+                portgate_id=getattr(existing_audit.packet, "portgate_id", None) or existing_audit.packet.shipment_id,
+                is_demo_fixture=bool(getattr(existing_audit.packet, "is_demo_fixture", False)),
             )
             # Guarantee locked buyer PO is strictly retained
             if existing_audit.packet.buyer_po:
@@ -774,6 +781,7 @@ async def re_audit(
             token=session_key,
             new_audit=new_audit,
             new_files={"inv": new_inv_bytes, "pl": new_pl_bytes},
+            is_simulated=is_sample,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -782,6 +790,60 @@ async def re_audit(
         ) from exc
 
     return updated_session
+
+
+@router.post(
+    "/api/links/{token}/simulate-revision",
+    response_model=AuditResponse,
+    summary="Demo-only: simulate supplier revision using seeded Rev v2 fixture",
+)
+async def simulate_revision(token: str) -> AuditResponse:
+    raw_session = session_store.get_session_by_supplier_token(token)
+    existing_audit = _check_supplier_magic_link_active(raw_session)
+    session_key = existing_audit.session_token
+
+    if not (getattr(existing_audit.packet, "is_demo_fixture", False) or getattr(existing_audit, "is_demo_fixture", False)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Simulated supplier revision is only allowed for seeded demo fixtures.",
+        )
+
+    unresolved_count = (
+        existing_audit.summary.unresolved_count
+        if existing_audit.summary
+        else sum(
+            1 for d in existing_audit.discrepancies
+            if d.resolution_state in ("UNRESOLVED", "REVISION_REQUESTED")
+        )
+    )
+    is_reopened = getattr(existing_audit, "reopened_for_revision", False)
+    if unresolved_count == 0 and not is_reopened:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Shipment packet is already reconciled and locked.",
+        )
+
+    updated_packet = build_mock_revised_packet(existing_audit.packet)
+    findings, passed_checks = run_deterministic_lint(updated_packet)
+    new_audit = build_audit_response(
+        packet=updated_packet,
+        findings=findings,
+        passed_checks=passed_checks,
+        session_token=session_key,
+        revision_number=existing_audit.revision_number + 1,
+    )
+    try:
+        return session_store.update_session_reaudit(
+            token=session_key,
+            new_audit=new_audit,
+            new_files={},
+            is_simulated=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
 
 
 # ---------------------------------------------------------------------------

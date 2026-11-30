@@ -345,7 +345,11 @@ class SessionStore:
                 fresh_token = f"shp_{seed_hash}"
                 raw_supplier_token = f"sup_{secrets.token_urlsafe(32)}"
                 now_iso = datetime.now(timezone.utc).isoformat()
-                packet = extracted_to_shipment_packet(build_mock_packet())
+                packet = extracted_to_shipment_packet(
+                    build_mock_packet(),
+                    portgate_id=fresh_token,
+                    is_demo_fixture=True,
+                )
                 seed_audit = run_deterministic_audit(
                     packet=packet,
                     session_token=fresh_token,
@@ -682,8 +686,11 @@ class SessionStore:
     def get_session(self, token: str) -> Optional[AuditResponse]:
         """
         Fetches the current AuditResponse by buyer session_token.
-        Enforces retention expiry for all sessions.
+        Enforces retention expiry for all sessions and rejects reserved offline sample tokens.
         """
+        tok_clean = (token or "").strip()
+        if not tok_clean or tok_clean in ("shp_sample_shreeji", "offline_sample") or tok_clean.startswith("offline_"):
+            return None
         retention_hours = config.get_retention_hours()
 
         # 1. Query Supabase
@@ -823,6 +830,7 @@ class SessionStore:
         token: str,
         new_audit: AuditResponse,
         new_files: Optional[Dict[str, Any]] = None,
+        is_simulated: bool = False,
     ) -> AuditResponse:
         """
         Applies a revised audit against an existing session:
@@ -996,29 +1004,49 @@ class SessionStore:
             })
 
         # Explicit upload ledger entry in decision_trail
-        doc_count = len([k for k in (new_files or {}).keys() if k in ("po", "inv", "pl") and (new_files or {})[k]])
-        doc_count_str = f"{doc_count} revised document(s)" if doc_count > 0 else "revised document(s)"
-        _append_decision_entry(new_audit.decision_trail, {
-            "id": f"DEC-UPLOAD-v{new_revision}",
-            "discrepancy_id": "REVISION_UPLOAD",
-            "title": f"Supplier Revised Packet Upload (Rev v{new_revision})",
-            "previous_state": "REVISION_REQUESTED",
-            "new_state": "ACTION_REQUIRED" if has_identity_mismatch else "CLEARED_BY_REVISION",
-            "action": (
-                f"Uploaded Revision v{new_revision} — Identity Mismatch Detected (0 conflicts reconciled)"
-                if has_identity_mismatch
-                else f"Uploaded Revision v{new_revision} — {len(auto_resolved_ids)} conflict(s) reconciled (SHA-256 verified)"
-            ),
-            "reason_chip": "Document Identity Mismatch" if has_identity_mismatch else "Supplier Portal Upload",
-            "note": (
-                f"Supplier uploaded {doc_count_str} via zero-login link. Document header mismatch with locked PO was detected; prior conflicts remain active."
-                if has_identity_mismatch
-                else f"Supplier uploaded {doc_count_str} via zero-login link. Verified SHA-256 signatures and automatically reconciled {len(auto_resolved_ids)} discrepancy item(s)."
-            ),
-            "actor_role": "SUPPLIER_PORTAL",
-            "actor_name": "Supplier Portal Upload (Zero-Login Magic Link)",
-            "timestamp": now_sec,
-        })
+        if is_simulated:
+            _append_decision_entry(new_audit.decision_trail, {
+                "id": f"DEC-UPLOAD-v{new_revision}",
+                "discrepancy_id": "REVISION_UPLOAD",
+                "title": f"Simulated supplier revision (demo) (Rev v{new_revision})",
+                "previous_state": "REVISION_REQUESTED",
+                "new_state": "ACTION_REQUIRED" if has_identity_mismatch else "CLEARED_BY_REVISION",
+                "action": (
+                    f"SIMULATED_REVISION (Rev v{new_revision}) — {len(auto_resolved_ids)} conflict(s) reconciled in demo"
+                ),
+                "reason_chip": "Simulated supplier revision (demo)",
+                "note": (
+                    f"Simulated supplier revision (demo) applied Rev v{new_revision} seeded documents and re-ran "
+                    f"deterministic audit rules ({len(auto_resolved_ids)} finding(s) reconciled)."
+                ),
+                "actor_role": "SUPPLIER_PORTAL",
+                "actor_name": f"Simulated supplier revision (demo) (Rev v{new_revision})",
+                "timestamp": now_sec,
+            })
+        else:
+            doc_count = len([k for k in (new_files or {}).keys() if k in ("po", "inv", "pl") and (new_files or {})[k]])
+            doc_count_str = f"{doc_count} revised document(s)" if doc_count > 0 else "revised document(s)"
+            _append_decision_entry(new_audit.decision_trail, {
+                "id": f"DEC-UPLOAD-v{new_revision}",
+                "discrepancy_id": "REVISION_UPLOAD",
+                "title": f"Supplier Revised Packet Upload (Rev v{new_revision})",
+                "previous_state": "REVISION_REQUESTED",
+                "new_state": "ACTION_REQUIRED" if has_identity_mismatch else "CLEARED_BY_REVISION",
+                "action": (
+                    f"Uploaded Revision v{new_revision} — Identity Mismatch Detected (0 conflicts reconciled)"
+                    if has_identity_mismatch
+                    else f"Uploaded Revision v{new_revision} — {len(auto_resolved_ids)} conflict(s) reconciled (SHA-256 verified)"
+                ),
+                "reason_chip": "Document Identity Mismatch" if has_identity_mismatch else "Supplier Portal Upload",
+                "note": (
+                    f"Supplier uploaded {doc_count_str} via zero-login link. Document header mismatch with locked PO was detected; prior conflicts remain active."
+                    if has_identity_mismatch
+                    else f"Supplier uploaded {doc_count_str} via zero-login link. Verified SHA-256 signatures and automatically reconciled {len(auto_resolved_ids)} discrepancy item(s)."
+                ),
+                "actor_role": "SUPPLIER_PORTAL",
+                "actor_name": "Supplier Portal Upload (Zero-Login Magic Link)",
+                "timestamp": now_sec,
+            })
 
         new_audit.decision_trail = _deduplicate_decision_trail(new_audit.decision_trail)
 

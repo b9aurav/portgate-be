@@ -65,6 +65,9 @@ class POLineItem(BaseModel):
     description: str
     hts_code: str = Field(default="", description="HS / HTS code on Buyer PO")
     quantity: float
+    prior_shipped: float = 0.0
+    open_balance: Optional[float] = None
+    open_line_value_usd: Optional[float] = None
     uom: str = "PCS"
     unit_price_usd: float
     total_usd: float
@@ -81,10 +84,14 @@ class BuyerPO(BaseModel):
     vendor_name: Optional[str] = None
     supplier_address: Optional[str] = None
     po_date: str = ""
+    po_status: Optional[str] = None
+    shipment_ref: Optional[str] = None
     incoterms: str = ""
     incoterm: Optional[str] = None
     currency: Optional[str] = None
     quantity_tolerance_pct: float = 5.0
+    quantity_tolerance_source: str = "Configured default (+/- 5%)"
+    tolerance_statement: Optional[str] = None
     line_items: List[POLineItem] = Field(default_factory=list)
     total_po_value_usd: float = 0.0
     amendments: List[POAmendment] = Field(default_factory=list)
@@ -141,6 +148,7 @@ class CommercialInvoice(BaseModel):
     total_net_weight_kg: float = 0.0
     total_gross_weight_kg: float = 0.0
     total_invoice_value_usd: float = 0.0
+    shipment_ref: Optional[str] = None
     line_items: List[InvoiceLineItem] = Field(default_factory=list)
 
 
@@ -160,6 +168,7 @@ class PackingListCartonGroup(BaseModel):
 class PackingList(BaseModel):
     pl_number: str
     invoice_ref: str = ""
+    shipment_ref: Optional[str] = None
     total_cartons: int = 0
     total_quantity: float = 0.0
     total_net_weight_kg: float = 0.0
@@ -173,6 +182,9 @@ class PackingList(BaseModel):
 
 class ShipmentPacket(BaseModel):
     shipment_id: str = ""
+    document_shipment_ref: Optional[str] = None
+    portgate_id: Optional[str] = None
+    is_demo_fixture: bool = False
     corridor: str = ""
     port_of_loading: Optional[str] = None
     port_of_discharge: Optional[str] = None
