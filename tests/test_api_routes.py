@@ -253,8 +253,10 @@ def test_post_reaudit_flow_and_cleared_lockout(
     - Requires at least one revised file when mock=False (400 if none provided).
     - Returns 400 Bad Request when the shipment packet is already cleared and locked.
     """
-    # 1. Create dirty session with unresolved items
-    audit = run_deterministic_audit(dirty_packet_v1)
+    # 1. Create dirty demo session with unresolved items
+    demo_pkt = dirty_packet_v1.model_copy(deep=True)
+    demo_pkt.is_demo_fixture = True
+    audit = run_deterministic_audit(demo_pkt)
     stored = session_store.create_or_replace_session(
         audit,
         owner_id="sandbox_reaudit_route_test",
@@ -461,19 +463,32 @@ def test_post_workspace_claim(client: TestClient, dirty_packet_v1: ShipmentPacke
 # ---------------------------------------------------------------------------
 # 11. Magic Link Security: Revocation, Rotation, and Audit Logging
 # ---------------------------------------------------------------------------
-def test_reaudit_decision_trail_upload_event(client: TestClient, dirty_packet_v1: ShipmentPacket):
-    """Supplier re-audit logs an explicit upload event with actor 'Supplier Portal Upload (Zero-Login Magic Link)'."""
+def test_reaudit_decision_trail_upload_event(
+    client: TestClient,
+    dirty_packet_v1: ShipmentPacket,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Supplier re-audit with real PDFs logs an explicit upload event with actor 'Supplier Portal Upload (Zero-Login Magic Link)'."""
     audit = run_deterministic_audit(dirty_packet_v1)
     stored = session_store.create_or_replace_session(
         audit,
         owner_id="sandbox_upload_test",
-        files={"po": b"mock_po", "inv": b"mock_inv", "pl": b"mock_pl", "mock": True},
+        files={"po": b"mock_po", "inv": b"mock_inv", "pl": b"mock_pl", "mock": False},
     )
     supplier_tok = stored.supplier_token
 
+    from app.services.extractor import build_mock_revised_packet
+    import app.api.routes as routes_module
+
+    def fake_extract(po_bytes=None, inv_bytes=None, pl_bytes=None, model=None, locked_po=None):
+        return _build_clean_extracted_from_rev()
+
+    monkeypatch.setattr(routes_module, "extract_shipment_packet", fake_extract)
+
     res = client.post(
         f"/api/links/{supplier_tok}/re-audit",
-        data={"mock": "true"},
+        files={"invoice_file": _make_dummy_pdf("revised_inv.pdf")},
+        data={"mock": "false"},
     )
     assert res.status_code == 200
     data = res.json()
@@ -483,6 +498,15 @@ def test_reaudit_decision_trail_upload_event(client: TestClient, dirty_packet_v1
     assert upload_entry["actor_name"] == "Supplier Portal Upload (Zero-Login Magic Link)"
     assert "Uploaded Revision v2" in upload_entry["action"]
     assert upload_entry["reason_chip"] == "Supplier Portal Upload"
+
+
+def _build_clean_extracted_from_rev():
+    import json
+    from pathlib import Path
+    from app.schemas.extraction import ExtractedShipmentPacket
+
+    rev_path = Path(__file__).resolve().parent / "fixtures" / "shreeji_v1" / "golden_revised_extraction.json"
+    return ExtractedShipmentPacket.model_validate(json.loads(rev_path.read_text(encoding="utf-8")))
 
 
 def test_rotate_magic_link_and_revocation_guardrails(client: TestClient, dirty_packet_v1: ShipmentPacket):

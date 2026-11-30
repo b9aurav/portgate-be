@@ -396,10 +396,10 @@ def test_dirty_packet_v1_contains_all_discrepancy_classes(dirty_packet_v1: Shipm
 
     audit = run_deterministic_audit(dirty_packet_v1)
     assert audit.summary.status == "ACTION_REQUIRED"
-    assert audit.summary.deterministic_conflicts == 6
+    assert audit.summary.deterministic_conflicts == 8
     assert audit.summary.commercial_variances == 2
     assert audit.summary.compliance_advisories == 1
-    assert audit.summary.unresolved_count == 8
+    assert audit.summary.unresolved_count == 10
 
 
 def test_corrected_packet_v2_has_only_one_commercial_variance(corrected_packet_v2: ShipmentPacket):

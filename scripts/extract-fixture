@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
 Manual verification script (NOT run in CI):
-Runs live Gemini PDF extraction on Packet 1 PDFs and diffs key fields against
-tests/fixtures/packet1_V1/golden_extraction.json.
+Runs live Gemini PDF extraction on fixture PDFs (shreeji_v1 or packet1_V1)
+and diffs extracted fields against that fixture's golden_extraction.json.
 
 Usage:
-    GOOGLE_API_KEY=... python scripts/extract-fixture
+    GOOGLE_API_KEY=... python scripts/extract-fixture --fixture shreeji_v1
+    GOOGLE_API_KEY=... python scripts/extract-fixture --fixture packet1_V1
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -21,16 +23,39 @@ sys.path.insert(0, str(ROOT))
 from app.schemas.extraction import ExtractedShipmentPacket
 from app.services.extractor import extract_shipment_packet
 
+FIXTURES = {
+    "shreeji_v1": {
+        "po": "test_po.pdf",
+        "inv": "test_tally_inv.pdf",
+        "pl": "test_pl.pdf",
+    },
+    "packet1_V1": {
+        "po": "01_Packet1_v1_Authoritative_Buyer_PO.pdf",
+        "inv": "02_Packet1_v1_Defective_Commercial_Invoice.pdf",
+        "pl": "03_Packet1_v1_Defective_Packing_List.pdf",
+    },
+}
+
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Manual live Gemini extraction check vs golden fixture")
+    parser.add_argument(
+        "--fixture",
+        choices=sorted(FIXTURES.keys()),
+        default="shreeji_v1",
+        help="Fixture folder under tests/fixtures/ to test (default: shreeji_v1)",
+    )
+    args = parser.parse_args()
+
     if not os.getenv("GOOGLE_API_KEY"):
         print("Error: GOOGLE_API_KEY environment variable is required to run live extraction.", file=sys.stderr)
         return 1
 
-    fixture_dir = ROOT / "tests" / "fixtures" / "packet1_V1"
-    po_bytes = (fixture_dir / "01_Packet1_v1_Authoritative_Buyer_PO.pdf").read_bytes()
-    inv_bytes = (fixture_dir / "02_Packet1_v1_Defective_Commercial_Invoice.pdf").read_bytes()
-    pl_bytes = (fixture_dir / "03_Packet1_v1_Defective_Packing_List.pdf").read_bytes()
+    fixture_dir = ROOT / "tests" / "fixtures" / args.fixture
+    spec = FIXTURES[args.fixture]
+    po_bytes = (fixture_dir / spec["po"]).read_bytes()
+    inv_bytes = (fixture_dir / spec["inv"]).read_bytes()
+    pl_bytes = (fixture_dir / spec["pl"]).read_bytes()
 
     golden_raw = json.loads((fixture_dir / "golden_extraction.json").read_text(encoding="utf-8"))
     golden = ExtractedShipmentPacket.model_validate(golden_raw)
@@ -39,15 +64,31 @@ def main() -> int:
 
     checks = [
         ("po_number", extracted.metadata.po_number, golden.metadata.po_number),
+        ("po_status", getattr(extracted.metadata, "po_status", None), getattr(golden.metadata, "po_status", None)),
+        ("po_tolerance_pct", getattr(extracted.metadata, "po_tolerance_pct", None), getattr(golden.metadata, "po_tolerance_pct", None)),
+        ("po_shipment_ref", getattr(extracted.metadata, "po_shipment_ref", None), getattr(golden.metadata, "po_shipment_ref", None)),
         ("invoice_no", extracted.metadata.invoice_no, golden.metadata.invoice_no),
         ("export_tax_route", extracted.metadata.export_tax_route, golden.metadata.export_tax_route),
         ("total_cartons_declared", extracted.metadata.total_cartons_declared, golden.metadata.total_cartons_declared),
         ("total_cartons", extracted.metadata.total_cartons, golden.metadata.total_cartons),
-        ("po_lines[0].part_number", extracted.po_lines[0].part_number if extracted.po_lines else None, golden.po_lines[0].part_number),
-        ("inv_lines[0].part_number", extracted.inv_lines[0].part_number if extracted.inv_lines else None, golden.inv_lines[0].part_number),
-        ("inv_lines[0].rate", extracted.inv_lines[0].rate if extracted.inv_lines else None, golden.inv_lines[0].rate),
-        ("inv_lines[0].qty", extracted.inv_lines[0].qty if extracted.inv_lines else None, golden.inv_lines[0].qty),
+        ("len(po_lines)", len(extracted.po_lines), len(golden.po_lines)),
+        ("len(inv_lines)", len(extracted.inv_lines), len(golden.inv_lines)),
+        ("len(pl_lines)", len(extracted.pl_lines), len(golden.pl_lines)),
     ]
+    if golden.po_lines and extracted.po_lines:
+        checks.append(("po_lines[0].part_number", extracted.po_lines[0].part_number, golden.po_lines[0].part_number))
+    if len(golden.po_lines) > 1 and len(extracted.po_lines) > 1:
+        checks.append(("po_lines[1].open", extracted.po_lines[1].open, golden.po_lines[1].open))
+    if golden.inv_lines and extracted.inv_lines:
+        checks.extend([
+            ("inv_lines[0].rate", extracted.inv_lines[0].rate, golden.inv_lines[0].rate),
+            ("inv_lines[0].qty", extracted.inv_lines[0].qty, golden.inv_lines[0].qty),
+        ])
+    if len(golden.inv_lines) > 2 and len(extracted.inv_lines) > 2:
+        checks.extend([
+            ("inv_lines[2].net_wt_kg", extracted.inv_lines[2].net_wt_kg, golden.inv_lines[2].net_wt_kg),
+            ("inv_lines[2].gross_wt_kg", extracted.inv_lines[2].gross_wt_kg, golden.inv_lines[2].gross_wt_kg),
+        ])
 
     mismatches = 0
     for label, got, want in checks:
