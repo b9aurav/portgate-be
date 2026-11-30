@@ -73,11 +73,12 @@ def test_packet1_golden_audit_findings_and_extracted_only_facts(monkeypatch: pyt
     assert "+$0.50" in pr.description and "+3.9%" in pr.description
     assert "$12.50" in pr.description and "+6.0%" in pr.description
 
-    # B3: Extended line total $151,050 vs approved $127,500 (+23,550, +18.5%)
+    # B3: Extended line total $151,050 vs approved $127,500 (+23,550, +18.5%) — derived from the two above
     val = by_id["DISC-VALUE-1"]
     assert val.rule_id == "RULE-V06-LINE-TOTAL-VS-PO"
     assert val.category == "COMMERCIAL_VARIANCE"
     assert val.severity == "WARNING"
+    assert "derived from the two above" in val.title.lower()
     assert "151,050.00" in val.description and "127,500.00" in val.description
     assert "+$23,550.00" in val.description and "+18.5%" in val.description
 
@@ -104,11 +105,14 @@ def test_packet1_golden_audit_findings_and_extracted_only_facts(monkeypatch: pyt
     assert fr.rule_id == "RULE-C06-CIF-FREIGHT-NOT-ITEMIZED"
     assert fr.severity == "ADVISORY"
 
-    # B8: Required documents missing
+    # B8: Required documents missing (bill of lading labeled typically issued after loading)
     rd = by_id["DISC-REQUIRED-DOCS"]
     assert rd.rule_id == "RULE-C07-REQUIRED-DOCS-CHECKLIST"
     assert rd.severity == "ADVISORY"
-    assert "Required by PO but not in this packet: certificate of origin, bill of lading" in rd.description
+    assert (
+        "Required by PO but not in this packet: certificate of origin, bill of lading (typically issued after loading)"
+        in rd.description
+    )
 
     # B9: Reworded LUT/GST treatment without assuming LUT/Bond route
     lut = by_id["DISC-LUT-ARN"]
@@ -200,6 +204,28 @@ def test_po_without_amendments_preserves_base_values():
     assert packet.buyer_po.line_items[0].unit_price_usd == 12.5
     assert packet.buyer_po.line_items[0].total_usd == 125000.0
     assert packet.buyer_po.line_items[0].amendment_ref is None
+
+
+def test_required_docs_strips_catchall_and_fallback_evidence_populated():
+    extracted = _load_packet1_extracted()
+    extracted.metadata.required_documents = [
+        "commercial invoice",
+        "packing list",
+        "certificate of origin",
+        "bill of lading",
+        "any export / import data required by applicable authorities",
+    ]
+    extracted.metadata.evidence_snippets = []  # Simulate LLM omitting evidence_snippets
+    packet = extracted_to_shipment_packet(extracted)
+    audit = run_deterministic_audit(packet, session_token="shp_fallback_ev")
+
+    rd = next(d for d in audit.discrepancies if d.id == "DISC-REQUIRED-DOCS")
+    assert "applicable authorities" not in rd.description.lower()
+    assert "bill of lading (typically issued after loading)" in rd.description
+    assert all(
+        any(len(d.evidence) > 0 for d in [item])
+        for item in audit.discrepancies
+    )
 
 
 def test_d1_workspace_isolation_blocks_unauthenticated_and_cross_workspace(client: TestClient):

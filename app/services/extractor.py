@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import io
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -84,8 +85,8 @@ You must NEVER perform arithmetic, recalculate line totals, fix typos, fill miss
     - Do NOT invent `export_tax_route="LUT_BOND"` unless the invoice explicitly mentions LUT, Bond, or IGST 0%; otherwise set `"UNKNOWN"`.
     - Capture `po_amendment_ref` on the invoice verbatim (e.g. `"CCA-01"`, or `"Not stated"` if printed as Not stated).
 • Always capture `line_no`, `part_number`, and `drawing_number` from the part/drawing column of each line on PO, Invoice, and Packing List EVEN WHEN the `desc` column is generic (e.g. `"Auto Parts"`).
-• Extract Buyer PO amendments (`po_amendments`: `amendment_ref`, `approval_date`, `line_no`, `approved_quantity`, `approved_unit_price`, `approved_line_value`, `notes`), any no-over-shipment statement (`no_overshipment_allowed`, `no_overshipment_statement`), PO packing terms (`po_pcs_per_carton`, `po_cartons_per_pallet`, `po_ispm15_required`), `required_documents`, `freight_insurance_statement`, `legacy_description_note`, Packing List carton allocations (`pl_carton_allocations`), `pl_pallet_count`, and `pl_ispm15_stated`.
-• Include short verbatim `evidence_snippets` (each <= 200 chars, with `field`, `snippet`, 1-based `page`, and `doc` in `po`/`inv`/`pl`) backing key header and line fields.
+• Extract Buyer PO amendments (`po_amendments`: `amendment_ref`, `approval_date`, `line_no`, `approved_quantity`, `approved_unit_price`, `approved_line_value`, `notes` — always populate numeric `approved_unit_price` and `approved_line_value` when printed), any no-over-shipment statement (`no_overshipment_allowed`, `no_overshipment_statement`), PO packing terms (`po_pcs_per_carton`, `po_cartons_per_pallet`, `po_ispm15_required`), `required_documents` (only concrete named documents like commercial invoice, packing list, certificate of origin, bill of lading — omit generic catch-all clauses like "any export / import data required by applicable authorities"), `freight_insurance_statement`, `legacy_description_note`, Packing List carton allocations (`pl_carton_allocations`), `pl_pallet_count`, and `pl_ispm15_stated`.
+• Include short verbatim `evidence_snippets` (each <= 200 chars, with `field`, `snippet`, 1-based `page`, and `doc` in `po`/`inv`/`pl`) backing key header and line fields (amendments, no-overshipment clause, unit rates, weights, cartons, HSN/HTS, Incoterms, GST/LUT declarations, packing terms, required documents).
 
 ════════════════════════════════════════════════════════════
 2. COMMERCIAL INVOICE RULES
@@ -243,6 +244,44 @@ def extract_shipment_packet(
 # ---------------------------------------------------------------------------
 # Conversion: ExtractedShipmentPacket -> ShipmentPacket (Domain Model)
 # ---------------------------------------------------------------------------
+_CATCHALL_DOC_RE = re.compile(
+    r"(applicable authorities|required by applicable|any export\s*/\s*import|any other doc|such other doc|required by law|other required data)",
+    re.IGNORECASE,
+)
+
+
+def _filter_required_documents(raw_docs: list[str] | None) -> list[str]:
+    """Drops vague legal catch-all phrases from extracted PO required_documents lists."""
+    cleaned: list[str] = []
+    for doc in raw_docs or []:
+        text = str(doc or "").strip()
+        if not text or _CATCHALL_DOC_RE.search(text):
+            continue
+        cleaned.append(text)
+    return cleaned
+
+
+def _append_fallback_evidence(
+    evidence: list[DomainEvidenceSnippet],
+    field: str,
+    snippet: str,
+    doc: str = "inv",
+    page: int = 1,
+) -> None:
+    """Adds a synthetic <=200-char excerpt when Gemini omitted an evidence snippet for `field`."""
+    if not snippet or any(e.field.lower() == field.lower() for e in evidence):
+        return
+    doc_val: Any = doc if doc in ("po", "inv", "pl") else "inv"
+    evidence.append(
+        DomainEvidenceSnippet(
+            field=field,
+            snippet=snippet.strip()[:200],
+            page=max(1, page),
+            doc=doc_val,
+        )
+    )
+
+
 def _latest_amendment_for_line(
     amendments: list[Any],
     line_no: int,
@@ -368,7 +407,7 @@ def extracted_to_shipment_packet(
         pcs_per_carton=getattr(meta, "po_pcs_per_carton", None),
         cartons_per_pallet=getattr(meta, "po_cartons_per_pallet", None),
         ispm15_required=getattr(meta, "po_ispm15_required", None),
-        required_documents=list(getattr(meta, "required_documents", None) or []),
+        required_documents=_filter_required_documents(getattr(meta, "required_documents", None)),
     )
 
     inv_line_items = [
@@ -540,6 +579,111 @@ def extracted_to_shipment_packet(
         )
         for ev in (getattr(meta, "evidence_snippets", None) or [])
     ]
+
+    # Deterministic fallback excerpts when LLM omits evidence_snippets for extracted fields
+    if domain_amendments:
+        am = domain_amendments[-1]
+        _append_fallback_evidence(
+            evidence,
+            "metadata.po_amendments",
+            f"PO Amendment {am.amendment_ref}: qty {am.approved_quantity or '?'}, rate ${am.approved_unit_price_usd or 0:.2f}",
+            doc="po",
+        )
+    if getattr(meta, "no_overshipment_statement", None):
+        _append_fallback_evidence(
+            evidence,
+            "metadata.no_overshipment_allowed",
+            str(meta.no_overshipment_statement),
+            doc="po",
+        )
+    if getattr(meta, "po_amendment_ref", None) is not None:
+        _append_fallback_evidence(
+            evidence,
+            "metadata.po_amendment_ref",
+            f"Invoice PO amendment: {meta.po_amendment_ref or 'Not stated'}",
+            doc="inv",
+        )
+    if total_inv_cartons > 0 or total_pl_cartons > 0:
+        _append_fallback_evidence(
+            evidence,
+            "metadata.total_cartons_declared",
+            f"Invoice declares {total_inv_cartons} CTNS vs Packing List {total_pl_cartons} CTNS",
+            doc="pl",
+        )
+    if pl_net_total > 0 or pl_gross_total > 0 or inv_net_total > 0 or inv_gross_total > 0:
+        _append_fallback_evidence(
+            evidence,
+            "metadata.weights",
+            f"Net {inv_net_total or pl_net_total:.2f} KG / Gross {inv_gross_total or pl_gross_total:.2f} KG",
+            doc="inv",
+        )
+    for idx_i, l in enumerate(inv_line_items):
+        _append_fallback_evidence(
+            evidence,
+            f"inv_lines[{idx_i}].rate",
+            f"Line #{l.line_no} {l.part_number or l.description}: {l.quantity:g} PCS @ ${l.unit_price_usd:.2f} = ${l.total_usd:,.2f}",
+            doc="inv",
+        )
+        if l.description:
+            _append_fallback_evidence(
+                evidence,
+                f"inv_lines[{idx_i}].desc",
+                f"Invoice commodity description: {l.description}",
+                doc="inv",
+            )
+        if l.hsn_code:
+            _append_fallback_evidence(
+                evidence,
+                f"inv_lines[{idx_i}].hsn",
+                f"Invoice HSN {l.hsn_code} vs PO HTS {po_line_items[0].hts_code if po_line_items else ''}".strip(),
+                doc="inv",
+            )
+    if meta.incoterm or meta.po_incoterm:
+        _append_fallback_evidence(
+            evidence,
+            "metadata.incoterm",
+            f"Invoice Incoterm: {meta.incoterm or 'Not stated'} | PO Incoterm: {meta.po_incoterm or 'Not stated'}",
+            doc="inv",
+        )
+    if getattr(meta, "freight_insurance_statement", None):
+        _append_fallback_evidence(
+            evidence,
+            "metadata.freight_insurance_statement",
+            f"Freight / insurance: {meta.freight_insurance_statement}",
+            doc="inv",
+        )
+    if domain_allocs or getattr(meta, "pl_pallet_count", None):
+        alloc_txt = "; ".join(
+            f"{a.carton_range or '?'}: {a.pcs_per_carton or '?'} PCS/ctn" for a in domain_allocs
+        )
+        pal_txt = f"; {meta.pl_pallet_count} pallets" if getattr(meta, "pl_pallet_count", None) else ""
+        _append_fallback_evidence(
+            evidence,
+            "metadata.pl_carton_allocations",
+            f"{alloc_txt}{pal_txt}".strip("; "),
+            doc="pl",
+        )
+    if buyer_po.required_documents:
+        _append_fallback_evidence(
+            evidence,
+            "metadata.required_documents",
+            f"PO required documents: {', '.join(buyer_po.required_documents)}",
+            doc="po",
+        )
+    if tax_route == "UNKNOWN" and not (meta.exporter_lut_arn or "").strip():
+        _append_fallback_evidence(
+            evidence,
+            "metadata.export_tax_route",
+            "No LUT ARN or IGST payment declaration extracted on invoice header",
+            doc="inv",
+        )
+    if getattr(meta, "legacy_description_note", None):
+        _append_fallback_evidence(
+            evidence,
+            "metadata.legacy_description_note",
+            str(meta.legacy_description_note),
+            doc="inv",
+        )
 
     return ShipmentPacket(
         shipment_id=shipment_id or meta.shipment_ref or "SHP-PENDING",

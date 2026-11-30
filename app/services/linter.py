@@ -789,8 +789,11 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
             inv_item.po_line_ref = po_item.line_no
 
             # 6. RULE-V01-PO-PRICE-VARIANCE (CRITICAL) — B2/A6 compares against approved amendment baseline
+            has_price_finding = False
+            has_qty_finding = False
             price_diff = inv_item.unit_price_usd - po_item.unit_price_usd
             if abs(price_diff) >= 0.005:
+                has_price_finding = True
                 pct_diff = (price_diff / po_item.unit_price_usd) * 100 if po_item.unit_price_usd else 0.0
                 total_impact = price_diff * inv_item.quantity
                 sign = "+" if total_impact >= 0 else "-"
@@ -852,6 +855,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
             # 7. B1 RULE-V05-PO-OVERSHIPMENT vs RULE-V02-PO-QTY-TOLERANCE
             no_overship = bool(getattr(po, "no_overshipment_allowed", False))
             if no_overship and po_item.quantity > 0 and inv_item.quantity > po_item.quantity + 1e-6:
+                has_qty_finding = True
                 qty_over = inv_item.quantity - po_item.quantity
                 qty_over_pct = (qty_over / po_item.quantity) * 100.0
                 over_sev = config.get_overshipment_no_increase_severity()
@@ -896,6 +900,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     idx=idx,
                 )
                 if qty_disc is not None:
+                    has_qty_finding = True
                     findings.append(qty_disc)
 
             # B3. RULE-V06-LINE-TOTAL-VS-PO (when line math is valid and invoice line value exceeds approved PO line value)
@@ -911,8 +916,29 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     if base_tot is not None and abs(base_tot - po_item.total_usd) >= 0.05
                     else ""
                 )
+                if has_price_finding and has_qty_finding:
+                    derived_suffix = " — derived from the two above"
+                    derived_prefix = (
+                        "Derived from the unit price and quantity variances above (not an independent error): "
+                    )
+                    derived_impact = (
+                        "Derived mathematical consequence of the unit price and quantity variances above; "
+                        "resolving unit price and quantity reconciles line total."
+                    )
+                elif has_price_finding or has_qty_finding:
+                    derived_suffix = " — derived from variance above"
+                    derived_prefix = "Derived from the line variance above: "
+                    derived_impact = (
+                        "Derived consequence of the line variance above and may require buyer commercial approval."
+                    )
+                else:
+                    derived_suffix = ""
+                    derived_prefix = ""
+                    derived_impact = (
+                        "Invoice total above the approved PO commitment may require buyer commercial approval."
+                    )
                 desc_val = (
-                    f"Invoice line #{inv_item.line_no} total is ${inv_item.total_usd:,.2f} vs. "
+                    f"{derived_prefix}Invoice line #{inv_item.line_no} total is ${inv_item.total_usd:,.2f} vs. "
                     f"approved PO line value ${po_item.total_usd:,.2f} (+${val_diff:,.2f}, +{val_pct:.1f}%)."
                     f"{base_note}"
                 )
@@ -923,10 +949,10 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                         category="COMMERCIAL_VARIANCE",
                         severity=val_sev,
                         sev=_sev_short(val_sev),
-                        title=f"Line #{inv_item.line_no}: Line Value Exceeds Approved PO (+${val_diff:,.2f}, +{val_pct:.1f}%)",
+                        title=f"Line #{inv_item.line_no}: Line Value Exceeds Approved PO (+${val_diff:,.2f}, +{val_pct:.1f}%){derived_suffix}",
                         description=desc_val,
                         body=desc_val,
-                        impact="Invoice total above the approved PO commitment reflects compounded price and quantity variances and may require buyer commercial approval.",
+                        impact=derived_impact,
                         fix="Reconcile invoice rate/quantity to approved PO commitment or record buyer sign-off for the increased total value.",
                         source_doc_a="Buyer PO",
                         source_field_a=f"line_items[{idx}].total_usd",
@@ -1259,7 +1285,16 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
             )
 
         # B8. RULE-C07-REQUIRED-DOCS-CHECKLIST (ADVISORY / COMPLIANCE_ADVISORY)
-        req_docs = [d.strip() for d in (getattr(po, "required_documents", None) or []) if str(d).strip()]
+        _catchall_doc_re = re.compile(
+            r"(applicable authorities|required by applicable|any export\s*/\s*import|any other doc|such other doc|required by law|other required data)",
+            re.IGNORECASE,
+        )
+        _bol_re = re.compile(r"\b(bill of lading|air waybill|sea waybill|b/l|awb)\b", re.IGNORECASE)
+        req_docs = [
+            d.strip()
+            for d in (getattr(po, "required_documents", None) or [])
+            if str(d).strip() and not _catchall_doc_re.search(str(d))
+        ]
         if req_docs:
             present_raw = list(getattr(packet, "present_documents", None) or [])
             present_raw.extend(["commercial invoice", "packing list", "buyer po"])
@@ -1277,13 +1312,20 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     return True
                 return False
 
-            missing_docs = [d for d in req_docs if not _is_doc_present(d)]
-            if missing_docs:
+            def _format_missing_doc_label(doc: str) -> str:
+                if _bol_re.search(doc):
+                    return f"{doc} (typically issued after loading)"
+                return doc
+
+            missing_docs_raw = [d for d in req_docs if not _is_doc_present(d)]
+            if missing_docs_raw:
+                missing_docs = [_format_missing_doc_label(d) for d in missing_docs_raw]
                 b8_sev = config.get_required_docs_missing_severity()
                 missing_list = ", ".join(missing_docs)
                 desc_b8 = (
                     f"Required by PO but not in this packet: {missing_list}. "
-                    "Obtain missing supporting documents before final customs entry handoff."
+                    "Obtain missing pre-shipment documents prior to entry handoff; "
+                    "carrier transport documents such as a bill of lading are typically issued after loading."
                 )
                 findings.append(
                     DiscrepancyItem(
@@ -1295,8 +1337,8 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                         title="PO Required Documents Not Included in Packet",
                         description=desc_b8,
                         body=desc_b8,
-                        impact="Missing supporting documents requested by the Buyer PO may need follow-up prior to cargo release.",
-                        fix=f"Collect and attach the missing PO-required documents: {missing_list}.",
+                        impact="Missing pre-shipment supporting documents may need follow-up prior to cargo release; bills of lading are typically issued after vessel/flight loading.",
+                        fix=f"Collect and attach pre-shipment documents ({', '.join(missing_docs_raw)}) when available.",
                         source_doc_a="Buyer PO",
                         source_field_a="required_documents",
                         source_val_a=", ".join(req_docs),
@@ -1307,7 +1349,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                         cells=["po-docs"],
                         locs=[["po", "Buyer PO"]],
                         recommended_actions=[
-                            f"Request missing documents ({missing_list}) from supplier or freight forwarder",
+                            f"Confirm pre-shipment availability for missing documents ({missing_list})",
                         ],
                     )
                 )
@@ -1463,26 +1505,39 @@ def _attach_evidence_to_findings(
 ) -> None:
     """Associates relevant EvidenceSnippets from the packet with each finding."""
     key_map = {
+        "RULE-C01-PO-REFERENCE-MISMATCH": ("po_number", "buyer_po_ref"),
+        "RULE-C02-SUPPLIER-IDENTITY-MISMATCH": ("exporter_name", "supplier"),
+        "RULE-D00": ("carton", "weight"),
         "RULE-D01": ("carton", "ctns"),
         "RULE-D02": ("weight", "net_wt", "gross_wt"),
         "RULE-D03": ("gross_wt", "weight"),
+        "RULE-D04": ("uom", "rate"),
+        "RULE-D05": ("line_total", "rate", "total"),
+        "RULE-D06": ("total", "rate"),
+        "RULE-C00": ("part_number", "desc", "rate"),
         "RULE-V01": ("rate", "price", "amend"),
-        "RULE-V02": ("qty", "quantity"),
-        "RULE-V05": ("qty", "overship", "amend"),
-        "RULE-V06": ("line_total", "total", "amend"),
+        "RULE-V02": ("qty", "quantity", "rate"),
         "RULE-V03": ("incoterm",),
-        "RULE-C01": ("hsn", "hts", "hs"),
+        "RULE-V04": ("currency",),
+        "RULE-V05": ("qty", "quantity", "overship", "amend", "rate"),
+        "RULE-V06": ("line_total", "total", "amend", "rate"),
+        "RULE-V07": ("total", "incoterm"),
+        "RULE-C01-WCO-HS6-DIVERGENCE": ("hsn", "hts", "hs"),
+        "RULE-C02-EXPORT-GST-ROUTE": ("lut", "gst", "tax"),
         "RULE-C03": ("desc",),
         "RULE-C04": ("amend",),
         "RULE-C05": ("pcs_per_carton", "pallet", "alloc"),
         "RULE-C06": ("freight", "incoterm"),
         "RULE-C07": ("required_doc", "documents"),
-        "RULE-C02": ("lut", "gst", "tax"),
         "RULE-C08": ("legacy", "copied"),
     }
     for f in findings:
         matched: List[EvidenceSnippet] = []
-        prefixes = next((v for k, v in key_map.items() if f.rule_id.startswith(k)), ())
+        # Match exact rule_id first, then prefix
+        prefixes = key_map.get(f.rule_id) or next(
+            (v for k, v in key_map.items() if f.rule_id.startswith(k)),
+            (),
+        )
         for ev in evidence_pool:
             fld = ev.field.lower()
             if any(p in fld for p in prefixes) or fld in (f.source_field_a.lower(), f.source_field_b.lower()):
