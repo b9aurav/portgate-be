@@ -1,0 +1,195 @@
+{
+  "metadata": {
+    "po_number": "PO-DPI-2026-7740",
+    "buyer_po_ref": "PO-DPI-2026-7740",
+    "po_date": "2026-10-28",
+    "po_amendment_ref": "Not stated",
+    "po_amendments": [
+      {
+        "amendment_ref": "CCA-01",
+        "approval_date": "2026-11-02",
+        "line_no": 1,
+        "approved_quantity": 10000,
+        "approved_unit_price": 12.75,
+        "approved_line_value": 127500.0,
+        "notes": "CCA-01 approves a +2.0% unit-price variance and does not authorize any quantity increase."
+      }
+    ],
+    "no_overshipment_allowed": true,
+    "no_overshipment_statement": "No over-shipment permitted beyond the PO-authorized quantity of 10,000 PCS.",
+    "po_pcs_per_carton": 50,
+    "po_cartons_per_pallet": 10,
+    "po_ispm15_required": true,
+    "required_documents": [
+      "commercial invoice",
+      "packing list",
+      "certificate of origin",
+      "bill of lading"
+    ],
+    "invoice_no": "RPAF/EXP/26-27/118",
+    "invoice_date": "2026-11-04",
+    "packing_list_no": "RPAF/PL/26-27/118",
+    "shipment_ref": "RPAF-MUN-NYNJ-261108",
+    "total_cartons_declared": 200,
+    "total_net_weight_declared_kg": 21090.0,
+    "total_gross_weight_declared_kg": 20500.0,
+    "invoice_total_declared_usd": 151050.0,
+    "freight_insurance_statement": "Not separately itemized",
+    "legacy_description_note": "Legacy ACE cargo description copied from prior filing dated 2025-09-18.",
+    "total_cartons": 204,
+    "pl_pallet_count": 17,
+    "pl_ispm15_stated": true,
+    "pl_carton_allocations": [
+      {
+        "carton_range": "001-200",
+        "cartons": 200,
+        "pcs_per_carton": 56,
+        "total_pcs": 11200
+      },
+      {
+        "carton_range": "201-204",
+        "cartons": 4,
+        "pcs_per_carton": 50,
+        "total_pcs": 200
+      }
+    ],
+    "pl_total_net_weight_kg": 21090.0,
+    "pl_total_gross_weight_kg": 20500.0,
+    "exporter_name": "Rajkot Precision Auto Forgings",
+    "exporter_street": "42/3, Shapar-Veraval Industrial Estate",
+    "exporter_city": "Rajkot",
+    "exporter_state": "Gujarat",
+    "exporter_postal": "360024",
+    "exporter_country_iso": "IN",
+    "exporter_gstin": "24AAZCR0000A1Z5",
+    "exporter_iec": "AAZCR0000A",
+    "exporter_lut_arn": "",
+    "export_tax_route": "UNKNOWN",
+    "importer_name": "Detroit Powertrain Imports LLC",
+    "importer_city_state": "Detroit, MI",
+    "port_of_loading": "Mundra Port, Gujarat, India",
+    "port_of_discharge": "Port of New York / New Jersey, USA",
+    "pl_port_of_discharge": "New York / New Jersey, USA",
+    "incoterm": "CIF Port of New York / New Jersey, USA",
+    "currency": "USD",
+    "po_incoterm": "FOB Mundra Port, India",
+    "po_currency": "USD",
+    "evidence_snippets": [
+      {
+        "field": "metadata.po_amendments",
+        "snippet": "CCA-01 approved 2026-11-02: 10,000 PCS @ USD 12.75 = USD 127,500.00 (+2.0%)",
+        "page": 1,
+        "doc": "po"
+      },
+      {
+        "field": "metadata.no_overshipment_allowed",
+        "snippet": "No over-shipment permitted beyond the PO-authorized quantity of 10,000 PCS.",
+        "page": 1,
+        "doc": "po"
+      },
+      {
+        "field": "metadata.po_amendment_ref",
+        "snippet": "Buyer PO PO-DPI-2026-7740 | PO amendment Not stated",
+        "page": 1,
+        "doc": "inv"
+      },
+      {
+        "field": "inv_lines[0].rate",
+        "snippet": "001 RPAF-OFY-2207 Auto Parts 732619 11,400 PCS USD 13.25 / PCS USD 151,050.00",
+        "page": 1,
+        "doc": "inv"
+      },
+      {
+        "field": "inv_lines[0].desc",
+        "snippet": "Carrier / ACE cargo description Auto Parts",
+        "page": 1,
+        "doc": "inv"
+      },
+      {
+        "field": "metadata.incoterm",
+        "snippet": "Incoterm / named place CIF Port of New York / New Jersey, USA (Incoterms 2020)",
+        "page": 1,
+        "doc": "inv"
+      },
+      {
+        "field": "metadata.freight_insurance_statement",
+        "snippet": "Freight / insurance Not separately itemized",
+        "page": 1,
+        "doc": "inv"
+      },
+      {
+        "field": "metadata.total_cartons_declared",
+        "snippet": "200 CTNS declared on invoice vs Packing List 204 CARTONS",
+        "page": 1,
+        "doc": "pl"
+      },
+      {
+        "field": "metadata.weights",
+        "snippet": "Declared net weight 21,090.00 KG Declared gross weight 20,500.00 KG",
+        "page": 1,
+        "doc": "inv"
+      },
+      {
+        "field": "metadata.pl_carton_allocations",
+        "snippet": "Cartons 001-200: 56 PCS per carton (11,200 PCS). Cartons 201-204: 50 PCS per carton (200 PCS).",
+        "page": 1,
+        "doc": "pl"
+      },
+      {
+        "field": "metadata.required_documents",
+        "snippet": "Commercial invoice, detailed packing list, certificate of origin, bill of lading",
+        "page": 1,
+        "doc": "po"
+      },
+      {
+        "field": "metadata.legacy_description_note",
+        "snippet": "Legacy ACE cargo description copied from prior filing dated 2025-09-18.",
+        "page": 1,
+        "doc": "inv"
+      }
+    ]
+  },
+  "po_lines": [
+    {
+      "line_no": 1,
+      "sku": "RPAF-OFY-2207",
+      "part_number": "RPAF-OFY-2207",
+      "drawing_number": "DPI-TRN-2207 Rev C",
+      "desc": "Precision-forged alloy-steel transmission output yokes, machined, drilled and heat-treated; dedicated for motor-vehicle powertrain assemblies; unassembled; part no. RPAF-OFY-2207; drawing DPI-TRN-2207 Rev C; material SAE 4140 alloy steel.",
+      "hts": "870899",
+      "qty": 10000,
+      "prior": 0,
+      "open": 10000,
+      "price": 12.5,
+      "line_value": 125000.0
+    }
+  ],
+  "inv_lines": [
+    {
+      "line_no": 1,
+      "part_number": "RPAF-OFY-2207",
+      "drawing_number": "DPI-TRN-2207 Rev C",
+      "desc": "Auto Parts",
+      "hsn": "732619",
+      "qty": 11400,
+      "rate": 13.25,
+      "line_total": 151050.0,
+      "net_wt_kg": 21090.0,
+      "gross_wt_kg": 20500.0,
+      "ctns": 200
+    }
+  ],
+  "pl_lines": [
+    {
+      "line_no": 1,
+      "part_number": "RPAF-OFY-2207",
+      "drawing_number": "DPI-TRN-2207 Rev C",
+      "desc": "Precision-forged alloy-steel transmission output yokes, machined, drilled and heat-treated; dedicated for motor-vehicle powertrain assemblies; unassembled; part no. RPAF-OFY-2207; drawing DPI-TRN-2207 Rev C; material SAE 4140 alloy steel.",
+      "qty": 11400,
+      "ctns": 204,
+      "pcs_per_carton": null,
+      "net_wt_kg": 21090.0,
+      "gross_wt_kg": 20500.0
+    }
+  ]
+}

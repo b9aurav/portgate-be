@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""
+Manual verification script (NOT run in CI):
+Runs live Gemini PDF extraction on Packet 1 PDFs and diffs key fields against
+tests/fixtures/packet1_V1/golden_extraction.json.
+
+Usage:
+    GOOGLE_API_KEY=... python scripts/extract-fixture
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from app.schemas.extraction import ExtractedShipmentPacket
+from app.services.extractor import extract_shipment_packet
+
+
+def main() -> int:
+    if not os.getenv("GOOGLE_API_KEY"):
+        print("Error: GOOGLE_API_KEY environment variable is required to run live extraction.", file=sys.stderr)
+        return 1
+
+    fixture_dir = ROOT / "tests" / "fixtures" / "packet1_V1"
+    po_bytes = (fixture_dir / "01_Packet1_v1_Authoritative_Buyer_PO.pdf").read_bytes()
+    inv_bytes = (fixture_dir / "02_Packet1_v1_Defective_Commercial_Invoice.pdf").read_bytes()
+    pl_bytes = (fixture_dir / "03_Packet1_v1_Defective_Packing_List.pdf").read_bytes()
+
+    golden_raw = json.loads((fixture_dir / "golden_extraction.json").read_text(encoding="utf-8"))
+    golden = ExtractedShipmentPacket.model_validate(golden_raw)
+
+    extracted = extract_shipment_packet(po_bytes, inv_bytes, pl_bytes)
+
+    checks = [
+        ("po_number", extracted.metadata.po_number, golden.metadata.po_number),
+        ("invoice_no", extracted.metadata.invoice_no, golden.metadata.invoice_no),
+        ("export_tax_route", extracted.metadata.export_tax_route, golden.metadata.export_tax_route),
+        ("total_cartons_declared", extracted.metadata.total_cartons_declared, golden.metadata.total_cartons_declared),
+        ("total_cartons", extracted.metadata.total_cartons, golden.metadata.total_cartons),
+        ("po_lines[0].part_number", extracted.po_lines[0].part_number if extracted.po_lines else None, golden.po_lines[0].part_number),
+        ("inv_lines[0].part_number", extracted.inv_lines[0].part_number if extracted.inv_lines else None, golden.inv_lines[0].part_number),
+        ("inv_lines[0].rate", extracted.inv_lines[0].rate if extracted.inv_lines else None, golden.inv_lines[0].rate),
+        ("inv_lines[0].qty", extracted.inv_lines[0].qty if extracted.inv_lines else None, golden.inv_lines[0].qty),
+    ]
+
+    mismatches = 0
+    for label, got, want in checks:
+        if got != want:
+            print(f"[DIFF] {label}: got={got!r}, expected={want!r}")
+            mismatches += 1
+        else:
+            print(f"[OK]   {label}: {got!r}")
+
+    print("\nSummary:", f"{len(checks) - mismatches}/{len(checks)} matched")
+    return 0 if mismatches == 0 else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

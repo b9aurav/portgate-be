@@ -1163,7 +1163,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
             )
             if unreferenced:
                 b4_sev = config.get_po_amendment_unreferenced_severity()
-                date_part = f" ({latest_amend.amendment_date})" if latest_amend.amendment_date else ""
+                date_part = f" ({latest_amend.approval_date})" if latest_amend.approval_date else ""
                 desc_b4 = (
                     f"Buyer PO '{po.po_number}' carries approved amendment '{latest_amend.amendment_ref}'{date_part}, "
                     f"which is not referenced on the Commercial Invoice ('{inv_amend_ref or 'Not stated'}'). "
@@ -1205,9 +1205,9 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
         pl_allocs = getattr(pl, "carton_allocations", None) or []
         if po_pcs_ctn and po_pcs_ctn > 0:
             mismatch_groups = [
-                f"{g.carton_count} ctns @ {g.pcs_per_carton:g} PCS/ctn (range {g.carton_range})"
+                f"{g.cartons} ctns @ {g.pcs_per_carton:g} PCS/ctn (range {g.carton_range})"
                 for g in pl_allocs
-                if g.pcs_per_carton > 0 and abs(g.pcs_per_carton - po_pcs_ctn) > 0.05
+                if g.pcs_per_carton is not None and g.pcs_per_carton > 0 and abs(g.pcs_per_carton - po_pcs_ctn) > 0.05
             ]
             if mismatch_groups:
                 pack_diffs.append(
