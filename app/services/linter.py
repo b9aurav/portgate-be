@@ -454,22 +454,33 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
         item for item in pl.items
         if item.net_weight_kg >= item.gross_weight_kg
     ]
+    inverted_inv_items = [
+        item for item in inv.line_items
+        if item.net_weight_kg is not None
+        and item.gross_weight_kg is not None
+        and (item.net_weight_kg > 0 or item.gross_weight_kg > 0)
+        and item.net_weight_kg >= item.gross_weight_kg
+    ]
     header_pl_inverted = pl.total_net_weight_kg >= pl.total_gross_weight_kg
     header_inv_inverted = inv.total_net_weight_kg >= inv.total_gross_weight_kg
 
-    if inverted_pl_items:
-        first = inverted_pl_items[0]
+    if inverted_pl_items or inverted_inv_items:
+        is_pl = bool(inverted_pl_items)
+        first = inverted_pl_items[0] if is_pl else inverted_inv_items[0]
+        doc_label = "Packing List" if is_pl else "Commercial Invoice"
         line_num = first.line_no
         item_desc = first.description
-        net_val = first.net_weight_kg
-        gross_val = first.gross_weight_kg
+        net_val = float(first.net_weight_kg or 0.0)
+        gross_val = float(first.gross_weight_kg or 0.0)
         diff = net_val - gross_val
+        hdr_net = pl.total_net_weight_kg if is_pl else inv.total_net_weight_kg
+        hdr_gross = pl.total_gross_weight_kg if is_pl else inv.total_gross_weight_kg
 
         desc = (
-            f"Line #{line_num} ({item_desc}): Inverted weights declared on Packing List — "
+            f"Line #{line_num} ({item_desc}): Inverted weights declared on {doc_label} — "
             f"Net Weight ({net_val:.1f} kg) exceeds Gross Weight ({gross_val:.1f} kg) by {diff:.1f} kg. "
             f"Net cargo weight cannot physically exceed carton gross weight. "
-            f"(Total header weights: Net {pl.total_net_weight_kg:.1f} kg vs Gross {pl.total_gross_weight_kg:.1f} kg)."
+            f"(Total header weights: Net {hdr_net:.1f} kg vs Gross {hdr_gross:.1f} kg)."
         )
         title = f"Line #{line_num}: Physical Weight Inversion (Net {net_val:.1f} kg > Gross {gross_val:.1f} kg)"
         fix = f"Re-scale Line #{line_num} cartons and swap inverted Net ({net_val:.1f} kg) vs Gross ({gross_val:.1f} kg) weights."
@@ -487,17 +498,17 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 body=desc,
                 impact="Net weight above gross weight is physically impossible and usually signals a data-entry error. It can cause rework or delays.",
                 fix=fix,
-                source_doc_a="Packing List",
+                source_doc_a=doc_label,
                 source_field_a=f"Line #{line_num} Net Weight",
                 source_val_a=f"{net_val:.1f} KG",
-                source_doc_b="Packing List",
+                source_doc_b=doc_label,
                 source_field_b=f"Line #{line_num} Gross Weight",
                 source_val_b=f"{gross_val:.1f} KG",
                 highlight_cells=cells,
                 cells=cells,
-                locs=[["pl", "Packing List"], ["inv", "Commercial Invoice"]],
+                locs=[["pl", "Packing List"], ["inv", "Commercial Invoice"]] if is_pl else [["inv", "Commercial Invoice"], ["pl", "Packing List"]],
                 recommended_actions=[
-                    f"Correct Line #{line_num} Net ({net_val:.1f} kg) and Gross ({gross_val:.1f} kg) weights in Packing List",
+                    f"Correct Line #{line_num} Net ({net_val:.1f} kg) and Gross ({gross_val:.1f} kg) weights in {doc_label}",
                     "Perform certified scale weighment before port gate-in",
                 ],
             )
@@ -1476,7 +1487,10 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
         passed_checks.append(
             f"Carton parity verified: {inv.total_cartons_declared} CTNS on Invoice equals Packing List"
         )
-    if pl.total_net_weight_kg < pl.total_gross_weight_kg:
+    if (
+        pl.total_net_weight_kg < pl.total_gross_weight_kg
+        and not any(d.id == "DISC-WEIGHT-INV" for d in findings)
+    ):
         passed_checks.append(
             f"Weight physics verified: Net ({pl.total_net_weight_kg:.1f} kg) < Gross ({pl.total_gross_weight_kg:.1f} kg)"
         )

@@ -732,7 +732,7 @@ def build_mock_packet() -> ExtractedShipmentPacket:
         po_incoterm="FOB Mundra",
         po_currency="USD",
         total_cartons_declared=100,
-        total_cartons=110,
+        total_cartons=108,
     )
 
     po_lines = [
@@ -779,7 +779,7 @@ def build_mock_packet() -> ExtractedShipmentPacket:
         ExtractedInvLine(
             desc="LADIES COTTON PIQUE COLLAR T-SHIRT WHITE",
             hsn="6106.10.00",
-            qty=2050,  # Planting overage (+2.5%)
+            qty=2050,  # Partial vs 5000 PO qty (-59%)
             rate=6.40,  # Planting price variance ($6.40 vs $6.00)
             line_total=13120.00,
             net_wt_kg=410.0,
@@ -787,14 +787,14 @@ def build_mock_packet() -> ExtractedShipmentPacket:
             ctns=30,
         ),
         ExtractedInvLine(
-            desc="HEAVYWEIGHT FLEECE PULLOVER HOODIE ASH GREY",
+            desc="FLEECE PULLOVER HOODIE HEAVY GREY XL",
             hsn="6110.20.00",
             qty=1000,
             rate=11.00,
             line_total=11000.00,
-            net_wt_kg=520.0,
-            gross_wt_kg=490.0,  # Planting physical weight inversion (Net 520 > Gross 490)
-            ctns=30,  # Planting carton drift (total 100 CTNS vs PL 110 CTNS)
+            net_wt_kg=680.0,
+            gross_wt_kg=620.0,  # Physical weight inversion (Net 680 > Gross 620) per scripts/test_tally_inv.pdf
+            ctns=30,  # Total 100 CTNS vs PL 108 CTNS per scripts/test_pl.pdf
         ),
     ]
 
@@ -806,16 +806,16 @@ def build_mock_packet() -> ExtractedShipmentPacket:
             gross_wt_kg=420.0,
         ),
         ExtractedPLLine(
-            desc="Cartons 41-70: LADIES COTTON PIQUE COLLAR T-SHIRT",
+            desc="Cartons 41-70: LADIES COTTON PIQUE COLLAR T-SHIRT WHITE",
             ctns=30,
             net_wt_kg=410.0,
             gross_wt_kg=450.0,
         ),
         ExtractedPLLine(
-            desc="Cartons 71-110: HEAVYWEIGHT FLEECE PULLOVER HOODIE",
-            ctns=40,  # Causes 110 CTNS total vs 100 CTNS on invoice
-            net_wt_kg=520.0,
-            gross_wt_kg=490.0,
+            desc="Cartons 71-108: FLEECE PULLOVER HOODIE HEAVY GREY XL",
+            ctns=38,  # 108 CTNS total vs 100 CTNS on invoice per scripts/test_pl.pdf
+            net_wt_kg=580.0,
+            gross_wt_kg=620.0,
         ),
     ]
 
