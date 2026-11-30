@@ -139,6 +139,12 @@ def is_cleanup_scheduled() -> bool:
     return raw in ("true", "1", "yes", "on")
 
 
+def is_api_docs_enabled() -> bool:
+    """D2: /docs, /redoc, and /openapi.json are disabled unless ENABLE_API_DOCS=true."""
+    raw = os.getenv("ENABLE_API_DOCS", "false").strip().lower()
+    return raw in ("true", "1", "yes", "on")
+
+
 def get_turnstile_secret_key() -> str:
     return os.getenv("TURNSTILE_SECRET_KEY", "").strip()
 
@@ -149,17 +155,69 @@ def get_upstash_redis_config() -> tuple[str, str]:
     return url, token
 
 
-# Single config constant for 6-digit HS/HTS root mismatch rule severity ('advisory' | 'warning' | 'critical')
+# Single config constants for configurable rule severities ('advisory' | 'warning' | 'critical')
 HS_ROOT_MISMATCH_SEVERITY: str = os.getenv("HS_ROOT_MISMATCH_SEVERITY", "advisory").strip().lower()
+OVERSHIPMENT_NO_INCREASE_SEVERITY: str = os.getenv("OVERSHIPMENT_NO_INCREASE_SEVERITY", "critical").strip().lower()
+TOTAL_VALUE_VARIANCE_SEVERITY: str = os.getenv("TOTAL_VALUE_VARIANCE_SEVERITY", "warning").strip().lower()
+PO_AMENDMENT_UNREFERENCED_SEVERITY: str = os.getenv("PO_AMENDMENT_UNREFERENCED_SEVERITY", "advisory").strip().lower()
+PACKING_CONFIG_MISMATCH_SEVERITY: str = os.getenv("PACKING_CONFIG_MISMATCH_SEVERITY", "advisory").strip().lower()
+CIF_FREIGHT_UNITEMIZED_SEVERITY: str = os.getenv("CIF_FREIGHT_UNITEMIZED_SEVERITY", "advisory").strip().lower()
+REQUIRED_DOCS_MISSING_SEVERITY: str = os.getenv("REQUIRED_DOCS_MISSING_SEVERITY", "advisory").strip().lower()
+COPIED_PRIOR_DESC_RULE_ENABLED: bool = os.getenv("COPIED_PRIOR_DESC_RULE_ENABLED", "false").strip().lower() in ("true", "1", "yes", "on")
+COPIED_PRIOR_DESC_SEVERITY: str = os.getenv("COPIED_PRIOR_DESC_SEVERITY", "advisory").strip().lower()
+UNMATCHED_TOTAL_COMPARE_SEVERITY: str = os.getenv("UNMATCHED_TOTAL_COMPARE_SEVERITY", "warning").strip().lower()
 
 
-def get_hs_root_mismatch_severity() -> str:
-    raw = (os.getenv("HS_ROOT_MISMATCH_SEVERITY") or HS_ROOT_MISMATCH_SEVERITY or "advisory").strip().lower()
+def _resolve_rule_severity(env_name: str, constant_default: str) -> str:
+    raw = (os.getenv(env_name) or constant_default or "advisory").strip().lower()
     if raw == "critical":
         return "CRITICAL"
     if raw == "warning":
         return "WARNING"
     return "ADVISORY"
+
+
+def get_hs_root_mismatch_severity() -> str:
+    return _resolve_rule_severity("HS_ROOT_MISMATCH_SEVERITY", HS_ROOT_MISMATCH_SEVERITY)
+
+
+def get_overshipment_no_increase_severity() -> str:
+    return _resolve_rule_severity("OVERSHIPMENT_NO_INCREASE_SEVERITY", OVERSHIPMENT_NO_INCREASE_SEVERITY)
+
+
+def get_total_value_variance_severity() -> str:
+    return _resolve_rule_severity("TOTAL_VALUE_VARIANCE_SEVERITY", TOTAL_VALUE_VARIANCE_SEVERITY)
+
+
+def get_po_amendment_unreferenced_severity() -> str:
+    return _resolve_rule_severity("PO_AMENDMENT_UNREFERENCED_SEVERITY", PO_AMENDMENT_UNREFERENCED_SEVERITY)
+
+
+def get_packing_config_mismatch_severity() -> str:
+    return _resolve_rule_severity("PACKING_CONFIG_MISMATCH_SEVERITY", PACKING_CONFIG_MISMATCH_SEVERITY)
+
+
+def get_cif_freight_unitemized_severity() -> str:
+    return _resolve_rule_severity("CIF_FREIGHT_UNITEMIZED_SEVERITY", CIF_FREIGHT_UNITEMIZED_SEVERITY)
+
+
+def get_required_docs_missing_severity() -> str:
+    return _resolve_rule_severity("REQUIRED_DOCS_MISSING_SEVERITY", REQUIRED_DOCS_MISSING_SEVERITY)
+
+
+def is_copied_prior_desc_rule_enabled() -> bool:
+    raw = os.getenv("COPIED_PRIOR_DESC_RULE_ENABLED")
+    if raw is None:
+        return COPIED_PRIOR_DESC_RULE_ENABLED
+    return raw.strip().lower() in ("true", "1", "yes", "on")
+
+
+def get_copied_prior_desc_severity() -> str:
+    return _resolve_rule_severity("COPIED_PRIOR_DESC_SEVERITY", COPIED_PRIOR_DESC_SEVERITY)
+
+
+def get_unmatched_total_compare_severity() -> str:
+    return _resolve_rule_severity("UNMATCHED_TOTAL_COMPARE_SEVERITY", UNMATCHED_TOTAL_COMPARE_SEVERITY)
 
 
 # ---------------------------------------------------------------------------

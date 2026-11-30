@@ -72,10 +72,12 @@ def generate_cbp_mid(
     city: str,
 ) -> str:
     """
-    Generate a US CBP Manufacturer Identification (MID) code per CBP Appendix directive.
-    Structure: <CC><COMPANY_CODE><ADDRESS_DIGITS><CITY_CODE>
+    Derives a candidate Manufacturer Identification (MID) code from extracted exporter identity.
+    Returns '' if country_iso or company_name is absent (never invents default country).
     """
-    cc = re.sub(r"[^A-Za-z]", "", country_iso).upper()[:2] or "IN"
+    cc = re.sub(r"[^A-Za-z]", "", country_iso).upper()[:2]
+    if not cc or not (company_name or "").strip():
+        return ""
     comp = _company_code(company_name)
     addr = _address_number(street_address)
     cit = _city_code(city)
@@ -112,7 +114,9 @@ def calculate_extraction_confidence(packet: ShipmentPacket) -> tuple[float, list
     if not inv.exporter_name or inv.exporter_name == "Exporter":
         low_confidence_fields.append("commercial_invoice.exporter_name")
         deductions += 2.0
-    if (getattr(inv, "exporter_country_iso", "IN") or "IN").upper() == "IN" and not inv.exporter_gstin:
+    exp_iso = (getattr(inv, "exporter_country_iso", "") or "").upper().strip()
+    is_indian_inv = exp_iso == "IN" or inv.export_tax_route in ("LUT_BOND", "IGST_PAYMENT")
+    if is_indian_inv and not inv.exporter_gstin:
         low_confidence_fields.append("commercial_invoice.exporter_gstin")
         deductions += 1.0
     if inv.total_cartons_declared <= 0:
@@ -121,9 +125,6 @@ def calculate_extraction_confidence(packet: ShipmentPacket) -> tuple[float, list
     if inv.total_net_weight_kg <= 0 or inv.total_gross_weight_kg <= 0:
         low_confidence_fields.append("commercial_invoice.weights")
         deductions += 1.5
-    if not (inv.incoterms or inv.incoterm):
-        low_confidence_fields.append("commercial_invoice.incoterms")
-        deductions += 1.0
 
     # 2. Packing List Header Completeness
     if not pl.pl_number or pl.pl_number in ("PL-UNKNOWN", "UNKNOWN"):
@@ -144,9 +145,6 @@ def calculate_extraction_confidence(packet: ShipmentPacket) -> tuple[float, list
         if not po.buyer_name:
             low_confidence_fields.append("buyer_po.buyer_name")
             deductions += 1.5
-        if not (po.incoterms or po.incoterm):
-            low_confidence_fields.append("buyer_po.incoterms")
-            deductions += 1.0
         if po.total_po_value_usd <= 0:
             low_confidence_fields.append("buyer_po.total_value")
             deductions += 1.0
@@ -169,15 +167,28 @@ def calculate_extraction_confidence(packet: ShipmentPacket) -> tuple[float, list
                 low_confidence_fields.append("commercial_invoice.exporter_name (mismatched supplier)")
                 deductions += 15.0
 
-    # 4. Line Item Field Validity & Semantic Match Confidence
+    # 4. Line Item Field Validity & Semantic Match Confidence (A3/A4)
+    po_uses_part_numbers = bool(
+        po and any(getattr(p, "part_number", None) for p in po.line_items)
+    )
     if not inv.line_items:
         low_confidence_fields.append("commercial_invoice.line_items")
         deductions += 10.0
     else:
         for idx, line in enumerate(inv.line_items):
             field_prefix = f"commercial_invoice.line_items[{idx}]"
-            # Match confidence
-            if getattr(line, "match_confidence", "HIGH") == "MEDIUM":
+            if getattr(line, "line_no", 0) <= 0:
+                low_confidence_fields.append(f"{field_prefix}.line_no")
+                deductions += 1.0
+            if po_uses_part_numbers and not (getattr(line, "part_number", None) or "").strip():
+                low_confidence_fields.append(f"{field_prefix}.part_number")
+                deductions += 2.0
+
+            match_method = getattr(line, "match_method", None)
+            if match_method == "UNMATCHED" or line.po_line_ref is None and po is not None and match_method is not None:
+                low_confidence_fields.append(f"{field_prefix}.po_line_match")
+                deductions += 5.0
+            elif getattr(line, "match_confidence", "HIGH") == "MEDIUM":
                 low_confidence_fields.append(f"{field_prefix}.match_confidence")
                 deductions += 1.0
             elif getattr(line, "match_confidence", "HIGH") == "REVIEW_REQUIRED":
@@ -190,13 +201,16 @@ def calculate_extraction_confidence(packet: ShipmentPacket) -> tuple[float, list
                 low_confidence_fields.append(f"{field_prefix}.hsn_code")
                 deductions += 1.0
 
-            # Line quantity & rate checks
+            # Line quantity, unit price & line value checks (A3)
             if line.quantity <= 0:
                 low_confidence_fields.append(f"{field_prefix}.quantity")
-                deductions += 0.5
+                deductions += 1.0
             if line.unit_price_usd <= 0:
                 low_confidence_fields.append(f"{field_prefix}.unit_price")
-                deductions += 0.5
+                deductions += 1.0
+            if line.total_usd <= 0:
+                low_confidence_fields.append(f"{field_prefix}.line_value")
+                deductions += 1.0
 
             # Description length check
             if len((line.description or "").strip()) < 10:
@@ -264,27 +278,41 @@ def build_audit_response(
         passed_count=len(passed_checks),
     )
 
-    # DocumentViewer line items
+    # DocumentViewer line items (exposing base vs approved amendment values when present)
     po_lines_ui = [
         {
+            "line_no": l.line_no,
             "sku": l.sku,
+            "part_number": getattr(l, "part_number", None),
+            "drawing_number": getattr(l, "drawing_number", None),
             "desc": l.description,
             "hts": l.hts_code,
             "qty": int(l.quantity),
             "prior": 0,
             "open": int(l.quantity),
             "price": l.unit_price_usd,
+            "total": l.total_usd,
+            "base_qty": int(l.base_quantity) if getattr(l, "base_quantity", None) is not None else int(l.quantity),
+            "base_price": getattr(l, "base_unit_price_usd", None) if getattr(l, "base_unit_price_usd", None) is not None else l.unit_price_usd,
+            "base_total": getattr(l, "base_total_usd", None) if getattr(l, "base_total_usd", None) is not None else l.total_usd,
+            "amendment_ref": getattr(l, "amendment_ref", None),
         }
         for l in (po.line_items if po else [])
     ]
 
     inv_lines_ui = [
         {
+            "line_no": l.line_no,
+            "part_number": getattr(l, "part_number", None),
+            "drawing_number": getattr(l, "drawing_number", None),
             "desc": l.description,
             "hsn": l.hsn_code,
             "qty": int(l.quantity),
             "rate": l.unit_price_usd,
             "amount": l.total_usd,
+            "po_line_ref": l.po_line_ref,
+            "match_confidence": l.match_confidence,
+            "match_method": getattr(l, "match_method", None),
         }
         for l in inv.line_items
     ]
@@ -392,9 +420,9 @@ def build_audit_response(
 
     exp_street = getattr(inv, "exporter_street", None) or ""
     exp_city = getattr(inv, "exporter_city", None) or ""
-    exp_state = getattr(inv, "exporter_state", None) or "Gujarat"
-    exp_postal = getattr(inv, "exporter_postal", None) or "394221"
-    exp_country = getattr(inv, "exporter_country_iso", None) or "IN"
+    exp_state = getattr(inv, "exporter_state", None) or ""
+    exp_postal = getattr(inv, "exporter_postal", None) or ""
+    exp_country = getattr(inv, "exporter_country_iso", None) or ""
 
     if not exp_street or not exp_city:
         raw_addr = getattr(inv, "exporter_address", None) or (getattr(po, "supplier_address", None) if po else "") or ""
@@ -403,42 +431,53 @@ def build_audit_response(
             if len(parts) >= 3:
                 exp_street = f"{parts[0]}, {parts[1]}" if not exp_street else exp_street
                 exp_city = parts[2] if not exp_city else exp_city
-                exp_state = parts[3] if len(parts) > 3 else exp_state
-                exp_postal = parts[4] if len(parts) > 4 else exp_postal
-                exp_country = parts[5] if len(parts) > 5 and len(parts[5]) == 2 else exp_country
+                exp_state = parts[3] if (len(parts) > 3 and not exp_state) else exp_state
+                exp_postal = parts[4] if (len(parts) > 4 and not exp_postal) else exp_postal
+                exp_country = parts[5] if (len(parts) > 5 and len(parts[5]) == 2 and not exp_country) else exp_country
             elif len(parts) == 2:
                 exp_street = parts[0] if not exp_street else exp_street
                 exp_city = parts[1] if not exp_city else exp_city
 
-    exp_street = exp_street or "Plot 2301, GIDC Pandesara"
-    exp_city = exp_city or "Surat"
-
-    inv_currency = getattr(inv, "currency", None) or "USD"
-    po_currency = (getattr(po, "currency", None) if po else None) or inv_currency
+    inv_currency = getattr(inv, "currency", None) or ""
+    po_currency = (getattr(po, "currency", None) if po else None) or ""
 
     corridor_str = getattr(packet, "corridor", None) or ""
     corridor_parts = [p.strip() for p in corridor_str.split("->")] if "->" in corridor_str else []
     pol = (
         getattr(packet, "port_of_loading", None)
         or (corridor_parts[0] if len(corridor_parts) >= 1 and corridor_parts[0] else None)
-        or "INMUN1"
+        or ""
     )
     pod = (
         getattr(packet, "port_of_discharge", None)
         or (corridor_parts[1] if len(corridor_parts) >= 2 and corridor_parts[1] else None)
-        or "USLAX"
+        or ""
     )
-    importer_name_val = po.buyer_name if po else "Pacific Coast Retail Group LLC"
-    importer_city_val = getattr(packet, "importer_city_state", None)
-    if importer_city_val is None or importer_city_val == "":
-        importer_city_val = "Los Angeles, CA" if pod.upper() == "USLAX" and "Pacific Coast" in importer_name_val else ""
+    importer_name_val = po.buyer_name if po else ""
+    importer_city_val = getattr(packet, "importer_city_state", None) or ""
+
+    mid_code = generate_cbp_mid(
+        country_iso=exp_country,
+        company_name=inv.exporter_name,
+        street_address=exp_street,
+        city=exp_city,
+    )
 
     metadata_ui: Dict[str, Any] = {
-        "po_number": po.po_number if po else (inv.buyer_po_ref or "PO-UNKNOWN"),
+        "po_number": po.po_number if po else (inv.buyer_po_ref or ""),
+        "po_date": (getattr(po, "po_date", None) or "") if po else "",
         "buyer_po_ref": inv_declared_po,
         "invoice_po_ref": inv_declared_po,
-        "po_supplier_name": (getattr(po, "supplier_name", None) or getattr(po, "vendor_name", None) or (inv.exporter_name if po is None else "")) if po else inv.exporter_name,
+        "po_supplier_name": (getattr(po, "supplier_name", None) or getattr(po, "vendor_name", None) or "") if po else "",
         "po_supplier_address": (getattr(po, "supplier_address", None) or "") if po else "",
+        "po_amendment_ref": getattr(inv, "po_amendment_ref", None) or "",
+        "po_amendments": [a.model_dump(mode="json") for a in (getattr(po, "amendments", None) or [])] if po else [],
+        "no_overshipment_allowed": bool(getattr(po, "no_overshipment_allowed", False)) if po else False,
+        "no_overshipment_statement": (getattr(po, "no_overshipment_statement", None) or "") if po else "",
+        "po_pcs_per_carton": getattr(po, "pcs_per_carton", None) if po else None,
+        "po_cartons_per_pallet": getattr(po, "cartons_per_pallet", None) if po else None,
+        "po_ispm15_required": getattr(po, "ispm15_required", None) if po else None,
+        "required_documents": list(getattr(po, "required_documents", None) or []) if po else [],
         "invoice_no": inv.invoice_number,
         "invoice_date": inv.invoice_date,
         "packing_list_no": pl.pl_number,
@@ -452,24 +491,25 @@ def build_audit_response(
         "exporter_iec": getattr(inv, "exporter_iec", None) or "",
         "exporter_lut_arn": inv.lut_arn_number or "",
         "export_tax_route": inv.export_tax_route,
+        "freight_insurance_statement": getattr(inv, "freight_insurance_statement", None) or "",
+        "legacy_description_note": getattr(inv, "legacy_description_note", None) or "",
         "importer_name": importer_name_val,
         "importer_city_state": importer_city_val,
         "port_of_loading": pol,
         "port_of_discharge": pod,
-        "incoterm": getattr(inv, "incoterms", None) or (po.incoterms if po else "FOB Mundra"),
+        "pl_port_of_discharge": getattr(pl, "port_of_discharge", None) or "",
+        "pl_pallet_count": getattr(pl, "pallet_count", None),
+        "pl_ispm15_stated": getattr(pl, "ispm15_stated", None),
+        "pl_carton_allocations": [a.model_dump(mode="json") for a in (getattr(pl, "carton_allocations", None) or [])],
+        "incoterm": getattr(inv, "incoterms", None) or getattr(inv, "incoterm", None) or "",
         "currency": inv_currency,
-        "po_incoterm": po.incoterms if po else "FOB Mundra",
+        "po_incoterm": (getattr(po, "incoterms", None) or getattr(po, "incoterm", None) or "") if po else "",
         "po_currency": po_currency,
         "total_cartons_declared": inv.total_cartons_declared,
         "total_cartons": pl.total_cartons,
+        "mid_code_derived": bool(mid_code),
+        "evidence_snippets": [e.model_dump(mode="json") for e in (getattr(packet, "evidence_snippets", None) or [])],
     }
-
-    mid_code = generate_cbp_mid(
-        country_iso=exp_country,
-        company_name=inv.exporter_name,
-        street_address=exp_street,
-        city=exp_city,
-    )
 
     expires_at = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
 

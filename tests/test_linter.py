@@ -577,7 +577,8 @@ def test_unexpected_invoice_line_mismatch(clean_packet: ShipmentPacket):
     assert line_mismatch is not None
     assert line_mismatch.severity == "CRITICAL"
     assert line_mismatch.category == "DETERMINISTIC_CONFLICT"
-    assert "Unordered Item" in line_mismatch.title or "Uncontracted Cargo" in line_mismatch.title
+    assert "couldn't be matched to a PO line" in line_mismatch.title
+    assert "Not evaluated: price, quantity and value checks need a matched line" in line_mismatch.description
 
 
 def test_currency_consistency_rule_and_passed_checks(clean_packet: ShipmentPacket):

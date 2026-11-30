@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 from app.schemas.domain import (
     AuditOverallStatus,
+    EvidenceSnippet,
     FindingCategory,
     ResolutionState,
     SeverityLevel,
@@ -46,6 +47,7 @@ class DiscrepancyItem(BaseModel):
     body: Optional[str] = None
     impact: Optional[str] = None
     fix: Optional[str] = None
+    evidence: List[EvidenceSnippet] = Field(default_factory=list)
 
 
 class AuditSummary(BaseModel):

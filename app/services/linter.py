@@ -23,11 +23,17 @@ The LLM is NEVER consulted here. All rules are pure deterministic Python.
 from __future__ import annotations
 
 import re
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from app import config
 from app.schemas.api import AuditResponse, DiscrepancyItem
-from app.schemas.domain import ShipmentPacket
+from app.schemas.domain import (
+    EvidenceSnippet,
+    InvoiceLineItem,
+    POLineItem,
+    PackingListCartonGroup,
+    ShipmentPacket,
+)
 
 CBP_VAGUE_DESCRIPTIONS_VERSION = "2025-09-ACE"
 
@@ -82,65 +88,154 @@ def _clean_company_tokens(company_name: str) -> list[str]:
     return [t for t in tokens if t not in _NOISE_WORDS and t.isalpha()]
 
 
-def _match_inv_line_to_po(inv_item: InvoiceLineItem, po_lines: List[POLineItem]) -> Optional[POLineItem]:
-    """
-    Semantically matches a Commercial Invoice line item to its corresponding
-    line on the locked Buyer PO using SKU, exact 6-digit HS root, line ref compatibility,
-    and product description commodity keywords.
-    """
-    inv_desc = (inv_item.description or "").lower()
-    inv_hsn_root = _clean_digits(inv_item.hsn_code)[:6]
-    inv_hsn_ch = inv_hsn_root[:2] if len(inv_hsn_root) >= 2 else ""
+def _sev_short(severity: str) -> str:
+    s = (severity or "WARNING").upper()
+    if s == "CRITICAL":
+        return "crit"
+    if s in ("ADVISORY", "INFO"):
+        return "adv"
+    return "warn"
 
-    # 1. Exact or partial SKU match
+
+def _norm_code(val: str | None) -> str:
+    """Alphanumeric uppercase normalization for part numbers and PO/invoice refs."""
+    return re.sub(r"[^A-Za-z0-9]", "", str(val or "")).upper()
+
+
+def _norm_desc(val: str | None) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", str(val or "").lower())).strip()
+
+
+def _is_vague_description(desc: str | None) -> bool:
+    raw = (desc or "").strip()
+    return len(raw) < 10 or raw.lower() in CBP_VAGUE_DESCRIPTIONS
+
+
+def _is_commodity_compatible(
+    item_desc: str | None,
+    item_hsn: str | None,
+    po_item: POLineItem,
+) -> bool:
+    """Reject blatant unrelated-chapter clashes (e.g. Ceramics 69 vs Apparel 61) unless description is vague."""
+    if _is_vague_description(item_desc):
+        return True
+    inv_hsn_ch = _clean_digits(item_hsn)[:2]
+    po_hts_ch = _clean_digits(po_item.hts_code)[:2]
+    if inv_hsn_ch and po_hts_ch and inv_hsn_ch != po_hts_ch:
+        textile_chapters = {str(c).zfill(2) for c in range(50, 64)}
+        if not (inv_hsn_ch in textile_chapters and po_hts_ch in textile_chapters):
+            inv_words = set(re.findall(r"[a-z]{4,}", (item_desc or "").lower())) - {"with", "size", "inch", "pack", "item", "good", "goods"}
+            po_words = set(re.findall(r"[a-z]{4,}", (po_item.description or "").lower())) - {"with", "size", "inch", "pack", "item", "good", "goods"}
+            if not (inv_words & po_words):
+                return False
+    return True
+
+
+def _match_line_to_po(
+    line_no: int,
+    part_number: Optional[str],
+    sku: Optional[str],
+    description: Optional[str],
+    hsn_code: Optional[str],
+    po_line_ref: Optional[int],
+    po_lines: List[POLineItem],
+    total_doc_lines: int,
+) -> Tuple[Optional[POLineItem], str, str]:
+    """
+    A2 Deterministic matching order for invoice and packing-list lines vs. Buyer PO lines:
+      (1) Buyer part number (or legacy SKU match / SKU inside description)
+      (2) Line number match (if part numbers do not conflict and commodities are compatible)
+      (3) Exact normalized description
+      (4) Single-line fallback: if PO and document each have exactly 1 line (and commodities
+          do not starkly conflict), match with 'REVIEW_REQUIRED' ('low-confidence match').
+    Returns: (matched_po_line, match_confidence, match_method).
+    """
+    if not po_lines:
+        return None, "REVIEW_REQUIRED", "UNMATCHED"
+
+    item_codes = {_norm_code(part_number), _norm_code(sku)} - {""}
+    desc_norm = _norm_desc(description)
+    desc_lower = (description or "").lower()
+
+    # 1. Buyer part number / SKU exact match
     for p in po_lines:
-        p_sku = (p.sku or "").lower().strip()
-        if p_sku and (p_sku in inv_desc or p_sku == getattr(inv_item, "sku", "").lower().strip()):
-            return p
+        p_codes = {_norm_code(getattr(p, "part_number", None)), _norm_code(p.sku)} - {""}
+        if item_codes and p_codes and (item_codes & p_codes):
+            return p, "HIGH", "PART_NUMBER"
+        p_raw_key = (getattr(p, "part_number", None) or p.sku or "").lower().strip()
+        if p_raw_key and len(p_raw_key) >= 4 and p_raw_key in desc_lower:
+            return p, "HIGH", "PART_NUMBER"
 
-    # 2. 6-digit HS root exact match
+    # Guard against mismatched explicit part number when PO uses part numbers
+    po_expects_parts = any(getattr(p, "part_number", None) for p in po_lines)
+    if item_codes and po_expects_parts:
+        # Part number was present on invoice/PL but matched no PO line
+        return None, "REVIEW_REQUIRED", "UNMATCHED"
+
+    # 2. Line number match
+    target_line_no = po_line_ref or line_no
+    for p in po_lines:
+        if p.line_no == target_line_no and _is_commodity_compatible(description, hsn_code, p):
+            # If PO expects a part number on this line and invoice omitted it -> REVIEW_REQUIRED
+            conf = "REVIEW_REQUIRED" if (getattr(p, "part_number", None) and not item_codes) else "HIGH"
+            return p, conf, "LINE_NUMBER"
+
+    # 3. Exact normalized description match
+    if desc_norm:
+        for p in po_lines:
+            if _norm_desc(p.description) == desc_norm:
+                conf = "REVIEW_REQUIRED" if (getattr(p, "part_number", None) and not item_codes) else "HIGH"
+                return p, conf, "NORMALIZED_DESC"
+
+    # 4. Single-line fallback (low-confidence match)
+    if len(po_lines) == 1 and total_doc_lines == 1:
+        p0 = po_lines[0]
+        if _is_commodity_compatible(description, hsn_code, p0):
+            return p0, "REVIEW_REQUIRED", "SINGLE_LINE_FALLBACK"
+
+    # Legacy compatibility fallback: HS-6 root or strong word overlap (for multi-line docs without part_numbers)
+    item_hsn_root = _clean_digits(hsn_code)[:6]
     for p in po_lines:
         p_hts_root = _clean_digits(p.hts_code)[:6]
-        if inv_hsn_root and p_hts_root and inv_hsn_root == p_hts_root:
-            return p
+        if item_hsn_root and p_hts_root and item_hsn_root == p_hts_root:
+            return p, "MEDIUM", "HS_ROOT"
 
-    # 3. Line ref match ONLY IF commodities are compatible
-    # (Textile chapters 50-63 are mutually compatible apparel chapters;
-    # but Chapter 69 Ceramics is strictly incompatible with Chapter 61 Apparel)
-    if inv_item.po_line_ref:
-        for p in po_lines:
-            if p.line_no == inv_item.po_line_ref:
-                p_hts_ch = _clean_digits(p.hts_code)[:2]
-                is_compatible = True
-                if inv_hsn_ch and p_hts_ch:
-                    if inv_hsn_ch != p_hts_ch:
-                        textile_chapters = {str(c).zfill(2) for c in range(50, 64)}
-                        if not (inv_hsn_ch in textile_chapters and p_hts_ch in textile_chapters):
-                            is_compatible = False
-                if is_compatible:
-                    return p
+    return None, "REVIEW_REQUIRED", "UNMATCHED"
 
-    # 4. Keyword semantic overlap match (e.g. "t-shirt", "polo", "hoodie", "fleece")
-    inv_words = set(re.findall(r"[a-z]{4,}", inv_desc)) - {"with", "size", "inch", "pack", "white", "black", "item", "good", "goods"}
-    best_p = None
-    best_overlap = 0
-    for p in po_lines:
-        p_words = set(re.findall(r"[a-z]{4,}", (p.description or "").lower())) - {"with", "size", "inch", "pack", "white", "black", "item", "good", "goods"}
-        overlap = len(inv_words & p_words)
-        p_hts_ch = _clean_digits(p.hts_code)[:2]
-        is_compatible = True
-        if inv_hsn_ch and p_hts_ch and inv_hsn_ch != p_hts_ch:
-            textile_chapters = {str(c).zfill(2) for c in range(50, 64)}
-            if not (inv_hsn_ch in textile_chapters and p_hts_ch in textile_chapters):
-                is_compatible = False
-        if overlap > best_overlap and is_compatible:
-            best_overlap = overlap
-            best_p = p
 
-    if best_overlap >= 1:
-        return best_p
+def _match_inv_line_to_po(
+    inv_item: InvoiceLineItem,
+    po_lines: List[POLineItem],
+    total_inv_lines: int = 1,
+) -> Tuple[Optional[POLineItem], str, str]:
+    return _match_line_to_po(
+        line_no=inv_item.line_no,
+        part_number=getattr(inv_item, "part_number", None),
+        sku=getattr(inv_item, "sku", None),
+        description=inv_item.description,
+        hsn_code=inv_item.hsn_code,
+        po_line_ref=inv_item.po_line_ref,
+        po_lines=po_lines,
+        total_doc_lines=total_inv_lines,
+    )
 
-    return None
+
+def _match_pl_line_to_po(
+    pl_item: PackingListCartonGroup,
+    po_lines: List[POLineItem],
+    total_pl_lines: int = 1,
+) -> Optional[POLineItem]:
+    po_item, _, _ = _match_line_to_po(
+        line_no=pl_item.line_no,
+        part_number=getattr(pl_item, "part_number", None),
+        sku=None,
+        description=pl_item.description,
+        hsn_code=None,
+        po_line_ref=None,
+        po_lines=po_lines,
+        total_doc_lines=total_pl_lines,
+    )
+    return po_item
 
 
 def _fmt_qty(val: float) -> str:
@@ -556,6 +651,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
     # =========================================================================
     # TIER 2: COMMERCIAL VARIANCES & BASELINE CONTRACT VERIFICATION
     # =========================================================================
+    unmatched_inv_lines: set[int] = set()
     if po is not None:
         # Check 2a: Strict PO Reference Match (DISC-PO-MISMATCH)
         po_ref = (getattr(inv, "buyer_po_ref", None) or getattr(inv, "buyer_po_number", None) or getattr(inv, "po_number", None) or "").strip()
@@ -636,14 +732,30 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     )
                 )
 
-        # Check 2c: Line-level PO matching
+        # Check 2c: Line-level PO matching (A2/A3/A5 + A6/B1/B2/B3/B5)
         for idx, inv_item in enumerate(inv.line_items):
-            po_item = _match_inv_line_to_po(inv_item, po.line_items)
+            po_item, match_conf, match_method = _match_inv_line_to_po(
+                inv_item,
+                po.line_items,
+                total_inv_lines=len(inv.line_items),
+            )
+            if match_conf == "REVIEW_REQUIRED" or inv_item.match_confidence != "REVIEW_REQUIRED":
+                inv_item.match_confidence = match_conf
+            inv_item.match_method = match_method
             if not po_item:
+                unmatched_inv_lines.add(inv_item.line_no)
+                inv_item.po_line_ref = None
+                part_label = f" (part {inv_item.part_number})" if getattr(inv_item, "part_number", None) else ""
+                vague_suffix = ""
+                if _is_vague_description((inv_item.description or "").strip()):
+                    vague_suffix = (
+                        f" Invoice commodity description '{inv_item.description}' is also generic "
+                        "and lacks specific product and material details."
+                    )
                 desc_unexp = (
-                    f"Commercial Invoice line #{inv_item.line_no} ('{inv_item.description}', HSN {inv_item.hsn_code}) "
-                    f"cannot be matched to any authorized line item on locked Buyer PO '{po.po_number}'. "
-                    "Billed items on the Commercial Invoice typically need to match items authorized on the governing Buyer PO."
+                    f"Commercial Invoice line #{inv_item.line_no}{part_label} ('{inv_item.description}', HSN {inv_item.hsn_code}) "
+                    f"couldn't be matched to any authorized line item on locked Buyer PO '{po.po_number}'. "
+                    f"Not evaluated: price, quantity and value checks need a matched line.{vague_suffix}"
                 )
                 findings.append(
                     DiscrepancyItem(
@@ -652,14 +764,14 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                         category="DETERMINISTIC_CONFLICT",
                         severity="CRITICAL",
                         sev="crit",
-                        title=f"Line #{inv_item.line_no}: Unordered Item Not Present on Locked Buyer PO",
+                        title=f"Line #{inv_item.line_no}: Invoice line couldn't be matched to a PO line (part number missing or description differs)",
                         description=desc_unexp,
                         body=desc_unexp,
-                        impact="Unordered line items may require buyer verification or an amended PO before shipment or entry preparation.",
-                        fix=f"Remove unordered commodity '{inv_item.description[:30]}' from invoice or issue Buyer PO amendment.",
+                        impact="Unmatched invoice lines block automatic reconciliation. Not evaluated: price, quantity and value checks need a matched line.",
+                        fix=f"Confirm part number / description on Commercial Invoice line #{inv_item.line_no} against Buyer PO '{po.po_number}', or issue an amended PO.",
                         source_doc_a="Buyer PO",
                         source_field_a="line_items",
-                        source_val_a="Not present on PO",
+                        source_val_a="No matching PO line",
                         source_doc_b="Commercial Invoice",
                         source_field_b=f"line_items[{idx}].description",
                         source_val_b=f"{inv_item.description} ({inv_item.quantity:g} {inv_item.uom})",
@@ -667,25 +779,42 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                         cells=[f"inv-desc{inv_item.line_no}"],
                         locs=[["inv", "Commercial Invoice"], ["po", "Buyer PO"]],
                         recommended_actions=[
-                            "Verify if item was shipped by mistake",
-                            "Request revised Commercial Invoice omitting uncontracted item",
+                            "Verify part number, line number, or product description against the Buyer PO",
+                            "Request revised Commercial Invoice with matching PO line / part identifier",
                         ],
                     )
                 )
                 continue
 
-            # 6. RULE-V01-PO-PRICE-VARIANCE (CRITICAL)
+            inv_item.po_line_ref = po_item.line_no
+
+            # 6. RULE-V01-PO-PRICE-VARIANCE (CRITICAL) — B2/A6 compares against approved amendment baseline
             price_diff = inv_item.unit_price_usd - po_item.unit_price_usd
             if abs(price_diff) >= 0.005:
                 pct_diff = (price_diff / po_item.unit_price_usd) * 100 if po_item.unit_price_usd else 0.0
                 total_impact = price_diff * inv_item.quantity
                 sign = "+" if total_impact >= 0 else "-"
                 impact_str = f"{sign}${abs(total_impact):,.2f}"
-                desc = (
-                    f"Commercial Invoice bills ${inv_item.unit_price_usd:.2f}/{inv_item.uom} vs. "
-                    f"Buyer PO ${po_item.unit_price_usd:.2f}/{po_item.uom} ({pct_diff:+.1f}%). "
-                    "Buyer review can clarify whether to accept the variance or request an invoice correction."
-                )
+                p_sign = "+" if price_diff >= 0 else "-"
+                base_unit = getattr(po_item, "base_unit_price_usd", None)
+                has_amend_delta = base_unit is not None and abs(base_unit - po_item.unit_price_usd) >= 0.005
+                if has_amend_delta and base_unit:
+                    base_pct = ((inv_item.unit_price_usd - base_unit) / base_unit) * 100.0
+                    desc = (
+                        f"Commercial Invoice bills ${inv_item.unit_price_usd:.2f}/{inv_item.uom} vs. "
+                        f"approved PO amendment ${po_item.unit_price_usd:.2f}/{inv_item.uom} "
+                        f"({p_sign}${abs(price_diff):.2f}, {pct_diff:+.1f}%); "
+                        f"base PO was ${base_unit:.2f} ({base_pct:+.1f}%). "
+                        "Buyer review can clarify whether to accept the variance or request an invoice correction."
+                    )
+                    src_a_val = f"${po_item.unit_price_usd:.2f} (approved; base ${base_unit:.2f})"
+                else:
+                    desc = (
+                        f"Commercial Invoice bills ${inv_item.unit_price_usd:.2f}/{inv_item.uom} vs. "
+                        f"Buyer PO ${po_item.unit_price_usd:.2f}/{inv_item.uom} ({pct_diff:+.1f}%). "
+                        "Buyer review can clarify whether to accept the variance or request an invoice correction."
+                    )
+                    src_a_val = f"${po_item.unit_price_usd:.2f}"
                 price_impact = (
                     "An invoice price above the agreed PO price may need correction or a buyer decision before payment or entry."
                     if price_diff > 0
@@ -705,7 +834,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                         fix="If revised price was agreed: Accept Variance & attach PO Amendment. Otherwise request corrected invoice at PO rate.",
                         source_doc_a="Buyer PO",
                         source_field_a=f"line_items[{idx}].unit_price_usd",
-                        source_val_a=f"${po_item.unit_price_usd:.2f}",
+                        source_val_a=src_a_val,
                         source_doc_b="Commercial Invoice",
                         source_field_b=f"line_items[{idx}].unit_price_usd",
                         source_val_b=f"${inv_item.unit_price_usd:.2f}",
@@ -720,15 +849,100 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     )
                 )
 
-            # 7. RULE-V02-PO-QTY-TOLERANCE (WARNING)
-            qty_disc = _check_quantity_tolerance(
-                inv_item=inv_item,
-                po_item=po_item,
-                tolerance_pct=po.quantity_tolerance_pct,
-                idx=idx,
-            )
-            if qty_disc is not None:
-                findings.append(qty_disc)
+            # 7. B1 RULE-V05-PO-OVERSHIPMENT vs RULE-V02-PO-QTY-TOLERANCE
+            no_overship = bool(getattr(po, "no_overshipment_allowed", False))
+            if no_overship and po_item.quantity > 0 and inv_item.quantity > po_item.quantity + 1e-6:
+                qty_over = inv_item.quantity - po_item.quantity
+                qty_over_pct = (qty_over / po_item.quantity) * 100.0
+                over_sev = config.get_overshipment_no_increase_severity()
+                desc_over = (
+                    f"Commercial Invoice bills {_fmt_qty(inv_item.quantity)} {inv_item.uom} vs. "
+                    f"PO authorized quantity {_fmt_qty(po_item.quantity)} {inv_item.uom} "
+                    f"(+{_fmt_qty(qty_over)}, +{qty_over_pct:.1f}%). "
+                    "PO specifies no over-shipment permitted beyond the authorized PO quantity."
+                )
+                findings.append(
+                    DiscrepancyItem(
+                        id=f"DISC-OVERSHIP-{inv_item.line_no}",
+                        rule_id="RULE-V05-PO-OVERSHIPMENT",
+                        category="COMMERCIAL_VARIANCE",
+                        severity=over_sev,
+                        sev=_sev_short(over_sev),
+                        title=f"Line #{inv_item.line_no}: Over-Shipment Beyond PO Limit (+{_fmt_qty(qty_over)} {inv_item.uom}, +{qty_over_pct:.1f}%)",
+                        description=desc_over,
+                        body=desc_over,
+                        impact="Shipping beyond a no-overshipment PO limit can require supplier quantity correction or an explicit buyer amendment before entry or payment.",
+                        fix="Reduce billed/shipped quantity to the PO-authorized cap or obtain a written buyer amendment approving the excess quantity.",
+                        source_doc_a="Buyer PO",
+                        source_field_a=f"line_items[{idx}].quantity",
+                        source_val_a=f"{_fmt_qty(po_item.quantity)} {po_item.uom} (max; no over-shipment)",
+                        source_doc_b="Commercial Invoice",
+                        source_field_b=f"line_items[{idx}].quantity",
+                        source_val_b=f"{_fmt_qty(inv_item.quantity)} {inv_item.uom}",
+                        highlight_cells=[f"po-open{inv_item.line_no}", f"inv-qty{inv_item.line_no}"],
+                        cells=[f"po-open{inv_item.line_no}", f"inv-qty{inv_item.line_no}"],
+                        locs=[["inv", "Commercial Invoice"], ["po", "Buyer PO"]],
+                        recommended_actions=[
+                            "Confirm whether buyer authorized excess units via written PO amendment",
+                            "If unapproved, request corrected invoice and packing adjustment within PO limit",
+                        ],
+                    )
+                )
+            else:
+                qty_disc = _check_quantity_tolerance(
+                    inv_item=inv_item,
+                    po_item=po_item,
+                    tolerance_pct=po.quantity_tolerance_pct,
+                    idx=idx,
+                )
+                if qty_disc is not None:
+                    findings.append(qty_disc)
+
+            # B3. RULE-V06-LINE-TOTAL-VS-PO (when line math is valid and invoice line value exceeds approved PO line value)
+            calc_line_total = round(inv_item.quantity * inv_item.unit_price_usd, 2)
+            math_valid = abs(calc_line_total - inv_item.total_usd) <= 0.05
+            if math_valid and po_item.total_usd > 0 and inv_item.total_usd > po_item.total_usd + 0.05:
+                val_diff = inv_item.total_usd - po_item.total_usd
+                val_pct = (val_diff / po_item.total_usd) * 100.0
+                val_sev = config.get_total_value_variance_severity()
+                base_tot = getattr(po_item, "base_total_usd", None)
+                base_note = (
+                    f" Base PO line value was ${base_tot:,.2f}."
+                    if base_tot is not None and abs(base_tot - po_item.total_usd) >= 0.05
+                    else ""
+                )
+                desc_val = (
+                    f"Invoice line #{inv_item.line_no} total is ${inv_item.total_usd:,.2f} vs. "
+                    f"approved PO line value ${po_item.total_usd:,.2f} (+${val_diff:,.2f}, +{val_pct:.1f}%)."
+                    f"{base_note}"
+                )
+                findings.append(
+                    DiscrepancyItem(
+                        id=f"DISC-VALUE-{inv_item.line_no}",
+                        rule_id="RULE-V06-LINE-TOTAL-VS-PO",
+                        category="COMMERCIAL_VARIANCE",
+                        severity=val_sev,
+                        sev=_sev_short(val_sev),
+                        title=f"Line #{inv_item.line_no}: Line Value Exceeds Approved PO (+${val_diff:,.2f}, +{val_pct:.1f}%)",
+                        description=desc_val,
+                        body=desc_val,
+                        impact="Invoice total above the approved PO commitment reflects compounded price and quantity variances and may require buyer commercial approval.",
+                        fix="Reconcile invoice rate/quantity to approved PO commitment or record buyer sign-off for the increased total value.",
+                        source_doc_a="Buyer PO",
+                        source_field_a=f"line_items[{idx}].total_usd",
+                        source_val_a=f"${po_item.total_usd:,.2f}",
+                        source_doc_b="Commercial Invoice",
+                        source_field_b=f"line_items[{idx}].total_usd",
+                        source_val_b=f"${inv_item.total_usd:,.2f}",
+                        highlight_cells=[f"po-total{inv_item.line_no}", f"inv-amt{inv_item.line_no}"],
+                        cells=[f"po-total{inv_item.line_no}", f"inv-amt{inv_item.line_no}"],
+                        locs=[["inv", "Commercial Invoice"], ["po", "Buyer PO"]],
+                        recommended_actions=[
+                            "Verify total payable commitment against approved PO / amendment",
+                            "Request supplier invoice adjustment or record explicit buyer exception",
+                        ],
+                    )
+                )
 
             # =========================================================================
             # TIER 3: COMPLIANCE ADVISORIES (HSN/HTS Root & Indian Export GST Route)
@@ -739,11 +953,7 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
             po_hts_root = _clean_digits(po_item.hts_code)[:6]
             if inv_hsn_root and po_hts_root and inv_hsn_root != po_hts_root:
                 hs_severity = config.get_hs_root_mismatch_severity()
-                hs_sev = (
-                    "crit"
-                    if hs_severity == "CRITICAL"
-                    else ("warn" if hs_severity == "WARNING" else "adv")
-                )
+                hs_sev = _sev_short(hs_severity)
                 hs_impact = (
                     "Invoice and PO tariff roots differ. Many importers' brokers assign the final HTS "
                     "at entry from their own parts list, so treat this as informational and confirm with your broker."
@@ -775,6 +985,48 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                         locs=[["inv", "Commercial Invoice"], ["po", "Buyer PO"]],
                         recommended_actions=[
                             "Treat as informational and confirm final HTS classification with your licensed US Customs Broker",
+                        ],
+                    )
+                )
+
+        # A3 Header Total Fallback when any invoice line was unmatched
+        if unmatched_inv_lines:
+            inv_total_val = inv.total_invoice_value_usd or sum(l.total_usd for l in inv.line_items)
+            po_total_val = po.total_po_value_usd or sum(l.total_usd for l in po.line_items)
+            if inv_total_val > 0 and po_total_val > 0:
+                tot_diff = inv_total_val - po_total_val
+                tot_pct = (tot_diff / po_total_val) * 100.0
+                t_sign = "+" if tot_diff >= 0 else "-"
+                tot_sev = config.get_unmatched_total_compare_severity()
+                desc_tot = (
+                    f"Because line-level PO matching did not succeed for all lines, PortGate compared header totals only: "
+                    f"Invoice total ${inv_total_val:,.2f} vs. approved PO total ${po_total_val:,.2f} "
+                    f"({t_sign}${abs(tot_diff):,.2f}, {tot_pct:+.1f}%). "
+                    "Not evaluated: line-level price, quantity and value checks need a matched line."
+                )
+                findings.append(
+                    DiscrepancyItem(
+                        id="DISC-UNMATCHED-TOTAL",
+                        rule_id="RULE-V07-UNMATCHED-TOTAL-COMPARE",
+                        category="COMMERCIAL_VARIANCE",
+                        severity=tot_sev,
+                        sev=_sev_short(tot_sev),
+                        title=f"Header Total Comparison (Unmatched Line Fallback): ${inv_total_val:,.2f} vs. Approved PO ${po_total_val:,.2f} ({tot_pct:+.1f}%)",
+                        description=desc_tot,
+                        body=desc_tot,
+                        impact="Header total comparison is only a fallback when line matching fails; individual line prices and quantities remain unevaluated.",
+                        fix="Resolve the line matching gap so line-level unit price, quantity, and value checks can execute.",
+                        source_doc_a="Buyer PO",
+                        source_field_a="total_po_value_usd",
+                        source_val_a=f"${po_total_val:,.2f}",
+                        source_doc_b="Commercial Invoice",
+                        source_field_b="total_invoice_value_usd",
+                        source_val_b=f"${inv_total_val:,.2f}",
+                        highlight_cells=["po-total", "inv-total"],
+                        cells=["po-total", "inv-total"],
+                        locs=[["inv", "Commercial Invoice"], ["po", "Buyer PO"]],
+                        recommended_actions=[
+                            "Confirm PO line mapping and part numbers so line checks can run",
                         ],
                     )
                 )
@@ -819,6 +1071,50 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 )
             )
 
+        # B7. RULE-C06-CIF-FREIGHT-NOT-ITEMIZED (ADVISORY / COMPLIANCE_ADVISORY)
+        if inv_inco_code in ("CIF", "CIP", "CFR", "CPT"):
+            stmt = (getattr(inv, "freight_insurance_statement", None) or "").strip()
+            stmt_l = stmt.lower()
+            freight_val = getattr(inv, "freight_usd", None) or 0.0
+            ins_val = getattr(inv, "insurance_usd", None) or 0.0
+            explicitly_unitemized = any(
+                kw in stmt_l
+                for kw in ("not separately itemized", "not itemized", "not stated", "included", "unitemized")
+            )
+            if explicitly_unitemized or (freight_val <= 0 and ins_val <= 0):
+                b7_sev = config.get_cif_freight_unitemized_severity()
+                desc_b7 = (
+                    f"Commercial Invoice uses {inv_inco_code} ({inv_inco_raw}) without separately itemizing international freight"
+                    + (" and insurance" if inv_inco_code in ("CIF", "CIP") else "")
+                    + ". Confirm freight and insurance deductions with your customs broker so dutiable value can be verified."
+                )
+                findings.append(
+                    DiscrepancyItem(
+                        id="DISC-CIF-FREIGHT",
+                        rule_id="RULE-C06-CIF-FREIGHT-NOT-ITEMIZED",
+                        category="COMPLIANCE_ADVISORY",
+                        severity=b7_sev,
+                        sev=_sev_short(b7_sev),
+                        title=f"{inv_inco_code} Invoice Without Itemized Freight / Insurance",
+                        description=desc_b7,
+                        body=desc_b7,
+                        impact="When freight and insurance are not itemized on a CIF/CIP/CFR/CPT invoice, customs brokers may need separate breakouts to determine dutiable value.",
+                        fix="Ask the supplier or forwarder to itemize ocean/air freight and marine insurance charges, or confirm dutiable basis with your broker.",
+                        source_doc_a="Commercial Invoice",
+                        source_field_a="incoterms",
+                        source_val_a=str(inv_inco_raw),
+                        source_doc_b="Commercial Invoice",
+                        source_field_b="freight_insurance_statement",
+                        source_val_b=stmt or "Not separately itemized",
+                        highlight_cells=["inv-incoterm"],
+                        cells=["inv-incoterm"],
+                        locs=[["inv", "Commercial Invoice"]],
+                        recommended_actions=[
+                            "Request separate freight and insurance breakdown if claiming FOB/FCA customs valuation deductions",
+                        ],
+                    )
+                )
+
         # 8b. RULE-V04-CURRENCY-CONSISTENCY (WARNING / COMMERCIAL_VARIANCE)
         po_curr = (getattr(po, "currency", None) or "USD").upper().strip()
         inv_curr = (getattr(inv, "currency", None) or "USD").upper().strip()
@@ -855,12 +1151,176 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 )
             )
 
-    # 9. RULE-C02-EXPORT-GST-ROUTE (CRITICAL hard conflict — supplier-only Indian export-tax reference)
-    if inv.export_tax_route == "LUT_BOND" and not (inv.lut_arn_number and inv.lut_arn_number.strip()):
+        # B4. RULE-C04-AMENDMENT-NOT-REFERENCED (ADVISORY / COMPLIANCE_ADVISORY)
+        po_amendments = getattr(po, "amendments", None) or []
+        if po_amendments:
+            latest_amend = po_amendments[-1]
+            inv_amend_ref = (getattr(inv, "po_amendment_ref", None) or "").strip()
+            unreferenced = (
+                not inv_amend_ref
+                or inv_amend_ref.lower() in ("not stated", "none", "n/a", "na", "-")
+                or latest_amend.amendment_ref.upper() not in inv_amend_ref.upper()
+            )
+            if unreferenced:
+                b4_sev = config.get_po_amendment_unreferenced_severity()
+                date_part = f" ({latest_amend.amendment_date})" if latest_amend.amendment_date else ""
+                desc_b4 = (
+                    f"Buyer PO '{po.po_number}' carries approved amendment '{latest_amend.amendment_ref}'{date_part}, "
+                    f"which is not referenced on the Commercial Invoice ('{inv_amend_ref or 'Not stated'}'). "
+                    "Referencing the approved amendment on the invoice can help AP and customs reviewers trace updated terms."
+                )
+                findings.append(
+                    DiscrepancyItem(
+                        id="DISC-AMENDMENT-REF",
+                        rule_id="RULE-C04-AMENDMENT-NOT-REFERENCED",
+                        category="COMPLIANCE_ADVISORY",
+                        severity=b4_sev,
+                        sev=_sev_short(b4_sev),
+                        title=f"Approved PO Amendment '{latest_amend.amendment_ref}' Not Referenced on Invoice",
+                        description=desc_b4,
+                        body=desc_b4,
+                        impact="Omitting the PO amendment reference can create manual trace work when comparing amended pricing or terms.",
+                        fix=f"Add PO amendment reference '{latest_amend.amendment_ref}' to the Commercial Invoice header if applicable.",
+                        source_doc_a="Buyer PO",
+                        source_field_a="amendments",
+                        source_val_a=f"{latest_amend.amendment_ref}{date_part}",
+                        source_doc_b="Commercial Invoice",
+                        source_field_b="po_amendment_ref",
+                        source_val_b=inv_amend_ref or "Not stated",
+                        highlight_cells=["po-number", "inv-po-ref"],
+                        cells=["po-number", "inv-po-ref"],
+                        locs=[["po", "Buyer PO"], ["inv", "Commercial Invoice"]],
+                        recommended_actions=[
+                            f"Confirm supplier is billing under amendment {latest_amend.amendment_ref} and cite it on the invoice",
+                        ],
+                    )
+                )
+
+        # B6. RULE-C05-PACKING-CONFIG-VS-PO (ADVISORY / COMPLIANCE_ADVISORY)
+        pack_diffs: List[str] = []
+        po_pcs_ctn = getattr(po, "pcs_per_carton", None)
+        po_ctns_pal = getattr(po, "cartons_per_pallet", None)
+        po_ispm = getattr(po, "ispm15_required", False)
+
+        pl_allocs = getattr(pl, "carton_allocations", None) or []
+        if po_pcs_ctn and po_pcs_ctn > 0:
+            mismatch_groups = [
+                f"{g.carton_count} ctns @ {g.pcs_per_carton:g} PCS/ctn (range {g.carton_range})"
+                for g in pl_allocs
+                if g.pcs_per_carton > 0 and abs(g.pcs_per_carton - po_pcs_ctn) > 0.05
+            ]
+            if mismatch_groups:
+                pack_diffs.append(
+                    f"pieces per carton differs ({'; '.join(mismatch_groups)} vs. PO {po_pcs_ctn:g} PCS/ctn)"
+                )
+
+        pl_pallets = getattr(pl, "pallet_count", None)
+        if po_ctns_pal and po_ctns_pal > 0 and pl_pallets and pl_pallets > 0 and pl.total_cartons > 0:
+            actual_ctns_per_pallet = pl.total_cartons / pl_pallets
+            if abs(actual_ctns_per_pallet - po_ctns_pal) > 0.05:
+                pack_diffs.append(
+                    f"cartons per pallet averages {actual_ctns_per_pallet:.1f} ({pl.total_cartons}/{pl_pallets}) vs. PO {po_ctns_pal:g}"
+                )
+
+        if po_ispm and pl_pallets and pl_pallets > 0 and getattr(pl, "ispm15_stated", None) is False:
+            pack_diffs.append("ISPM 15 heat-treatment mark is required by PO but not stated on the Packing List")
+
+        if pack_diffs:
+            b6_sev = config.get_packing_config_mismatch_severity()
+            desc_b6 = (
+                f"Packing List configuration differs from Buyer PO packing specification: {'; '.join(pack_diffs)}. "
+                "Verify warehouse receiving and palletization compatibility before dispatch."
+            )
+            findings.append(
+                DiscrepancyItem(
+                    id="DISC-PACKING-CONFIG",
+                    rule_id="RULE-C05-PACKING-CONFIG-VS-PO",
+                    category="COMPLIANCE_ADVISORY",
+                    severity=b6_sev,
+                    sev=_sev_short(b6_sev),
+                    title="Packing Configuration Differs From PO Terms",
+                    description=desc_b6,
+                    body=desc_b6,
+                    impact="Changes in carton pack density or pallet ti-hi can affect warehouse receiving slots, labeling, or freight cube assumptions.",
+                    fix="Confirm mixed carton pack counts and palletization plan with receiving warehouse, or repack to PO spec.",
+                    source_doc_a="Buyer PO",
+                    source_field_a="packing_terms",
+                    source_val_a=f"{po_pcs_ctn or '?'} PCS/ctn, {po_ctns_pal or '?'} ctns/pallet",
+                    source_doc_b="Packing List",
+                    source_field_b="carton_allocations",
+                    source_val_b="; ".join(pack_diffs),
+                    highlight_cells=["pl-cartons"],
+                    cells=["pl-cartons"],
+                    locs=[["po", "Buyer PO"], ["pl", "Packing List"]],
+                    recommended_actions=[
+                        "Notify destination warehouse of non-standard carton/pallet pack density",
+                    ],
+                )
+            )
+
+        # B8. RULE-C07-REQUIRED-DOCS-CHECKLIST (ADVISORY / COMPLIANCE_ADVISORY)
+        req_docs = [d.strip() for d in (getattr(po, "required_documents", None) or []) if str(d).strip()]
+        if req_docs:
+            present_raw = list(getattr(packet, "present_documents", None) or [])
+            present_raw.extend(["commercial invoice", "packing list", "buyer po"])
+            present_norm = " | ".join(re.sub(r"[^a-z0-9]+", " ", str(p).lower()).strip() for p in present_raw)
+
+            def _is_doc_present(req: str) -> bool:
+                r = re.sub(r"[^a-z0-9]+", " ", req.lower()).strip()
+                if not r:
+                    return True
+                if r in present_norm:
+                    return True
+                if "invoice" in r and "commercial invoice" in present_norm:
+                    return True
+                if "packing" in r and "packing list" in present_norm:
+                    return True
+                return False
+
+            missing_docs = [d for d in req_docs if not _is_doc_present(d)]
+            if missing_docs:
+                b8_sev = config.get_required_docs_missing_severity()
+                missing_list = ", ".join(missing_docs)
+                desc_b8 = (
+                    f"Required by PO but not in this packet: {missing_list}. "
+                    "Obtain missing supporting documents before final customs entry handoff."
+                )
+                findings.append(
+                    DiscrepancyItem(
+                        id="DISC-REQUIRED-DOCS",
+                        rule_id="RULE-C07-REQUIRED-DOCS-CHECKLIST",
+                        category="COMPLIANCE_ADVISORY",
+                        severity=b8_sev,
+                        sev=_sev_short(b8_sev),
+                        title="PO Required Documents Not Included in Packet",
+                        description=desc_b8,
+                        body=desc_b8,
+                        impact="Missing supporting documents requested by the Buyer PO may need follow-up prior to cargo release.",
+                        fix=f"Collect and attach the missing PO-required documents: {missing_list}.",
+                        source_doc_a="Buyer PO",
+                        source_field_a="required_documents",
+                        source_val_a=", ".join(req_docs),
+                        source_doc_b="Uploaded Packet",
+                        source_field_b="present_documents",
+                        source_val_b=f"Missing: {missing_list}",
+                        highlight_cells=["po-docs"],
+                        cells=["po-docs"],
+                        locs=[["po", "Buyer PO"]],
+                        recommended_actions=[
+                            f"Request missing documents ({missing_list}) from supplier or freight forwarder",
+                        ],
+                    )
+                )
+
+    # B9. RULE-C02-EXPORT-GST-ROUTE (CRITICAL hard conflict — supplier-only export GST treatment check)
+    exp_iso = (getattr(inv, "exporter_country_iso", None) or "").upper().strip()
+    is_indian_context = inv.export_tax_route == "LUT_BOND" or exp_iso in ("IN", "") or bool(inv.exporter_gstin)
+    has_igst_paid = inv.export_tax_route == "IGST_PAYMENT" or bool(getattr(inv, "igst_amount_usd", 0) and inv.igst_amount_usd > 0)
+    has_lut_arn = bool(inv.lut_arn_number and inv.lut_arn_number.strip())
+    if is_indian_context and not has_lut_arn and not has_igst_paid:
         desc_lut = (
-            "Invoice indicates zero-rated export under Letter of Undertaking (IGST = $0.00), "
-            "but the Indian CBIC LUT Application Reference Number (ARN) is omitted from the header. "
-            "Only the supplier can supply or correct this Indian export-tax reference."
+            "Invoice doesn't state the GST treatment of the export (LUT ARN or IGST paid). "
+            "Only the supplier can supply this."
         )
         findings.append(
             DiscrepancyItem(
@@ -872,29 +1332,30 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 cells=["inv-lut"],
                 locs=[["inv", "Commercial Invoice"]],
                 body=desc_lut,
-                impact="Indian export-tax reference missing for zero-rated LUT shipment; blocks reconciliation unless supplier updates the invoice or buyer records an explicit sign-off with a reason.",
-                fix="Supplier can add a valid FY LUT ARN on the Commercial Invoice header (or confirm IGST payment route).",
-                title="Missing LUT Bond ARN for Zero-Rated Export (Supplier Fix Required)",
+                impact="Indian export GST treatment (LUT ARN or IGST payment) is unstated; blocks reconciliation unless the supplier updates the invoice or the buyer records an explicit sign-off with a reason.",
+                fix="Supplier can add the FY LUT ARN or state IGST paid on the Commercial Invoice header.",
+                title="Missing Export GST Treatment (LUT ARN or IGST Paid)",
                 description=desc_lut,
                 source_doc_a="Commercial Invoice",
                 source_field_a="export_tax_route",
-                source_val_a="EXPORT UNDER LUT (IGST $0)",
+                source_val_a="Not stated" if inv.export_tax_route == "UNKNOWN" else "LUT declared (ARN missing)",
                 source_doc_b="Commercial Invoice",
                 source_field_b="lut_arn_number",
                 source_val_b="MISSING",
                 highlight_cells=["inv-lut"],
                 recommended_actions=[
-                    "Supplier: Add valid FY LUT ARN reference on Commercial Invoice header and re-upload",
+                    "Supplier: Add valid FY LUT ARN or IGST payment note on Commercial Invoice and re-upload",
                     "Or Buyer: Record an explicit sign-off with a written reason if handled offline",
                 ],
             )
         )
 
-    # 10. RULE-C03-CBP-VAGUE-CARGO-DESC (WARNING)
+    # 10. RULE-C03-CBP-VAGUE-CARGO-DESC (WARNING; linked with unmatched-line finding on A5)
     for idx, inv_item in enumerate(inv.line_items):
+        if po is not None and inv_item.line_no in unmatched_inv_lines:
+            continue  # A5: already linked inside DISC-UNEXPECTED-LINE-{line_no}
         raw_desc = (inv_item.description or "").strip()
-        cleaned_desc = raw_desc.lower()
-        if len(raw_desc) < 10 or cleaned_desc in CBP_VAGUE_DESCRIPTIONS:
+        if _is_vague_description(raw_desc):
             desc_vague = (
                 f"Commercial Invoice line #{inv_item.line_no} cargo description '{raw_desc}' is generic. "
                 "Generic commodity descriptions can delay manifest screening and entry classification review. "
@@ -922,13 +1383,52 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     cells=[f"inv-desc{inv_item.line_no}"],
                     locs=[["inv", "Commercial Invoice"]],
                     recommended_actions=[
-                        "Update Tally invoice description with precise fiber composition and garment type",
+                        "Update Commercial Invoice description with specific product identity and material composition",
                         "Align description with Buyer PO product specification",
                     ],
                 )
             )
 
-    # Compile Passed Checks
+    # B10. Optional (OFF by default): RULE-C08-COPIED-PRIOR-DESCRIPTION
+    legacy_note = (getattr(inv, "legacy_description_note", None) or "").strip()
+    if config.is_copied_prior_desc_rule_enabled() and legacy_note:
+        if any(kw in legacy_note.lower() for kw in ("copied", "prior filing", "legacy")):
+            b10_sev = config.get_copied_prior_desc_severity()
+            desc_b10 = (
+                f"Invoice includes note indicating description was reused from a prior filing ('{legacy_note}'). "
+                "Verify the current shipment description reflects actual goods shipped."
+            )
+            findings.append(
+                DiscrepancyItem(
+                    id="DISC-COPIED-DESC",
+                    rule_id="RULE-C08-COPIED-PRIOR-DESCRIPTION",
+                    category="COMPLIANCE_ADVISORY",
+                    severity=b10_sev,
+                    sev=_sev_short(b10_sev),
+                    title="Invoice Notes Cargo Description Copied from Prior Filing",
+                    description=desc_b10,
+                    body=desc_b10,
+                    impact="Reusing legacy cargo descriptions can carry over inaccurate commodity details.",
+                    fix="Confirm current commodity description against shipped engineering/part specs.",
+                    source_doc_a="Commercial Invoice",
+                    source_field_a="legacy_description_note",
+                    source_val_a=legacy_note,
+                    source_doc_b="Current PO Spec",
+                    source_field_b="line_items",
+                    source_val_b="Check against current shipment",
+                    highlight_cells=["inv-desc1"],
+                    cells=["inv-desc1"],
+                    locs=[["inv", "Commercial Invoice"]],
+                    recommended_actions=["Verify commodity wording is not stale copy-paste"],
+                )
+            )
+
+    # Attach extracted EvidenceSnippets to matching findings (C3)
+    evidence_pool = list(getattr(packet, "evidence_snippets", None) or [])
+    if evidence_pool:
+        _attach_evidence_to_findings(findings, evidence_pool)
+
+    # Compile Passed Checks (no invented ports)
     passed_checks: List[str] = []
     if inv.total_cartons_declared == pl.total_cartons:
         passed_checks.append(
@@ -939,23 +1439,56 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
             f"Weight physics verified: Net ({pl.total_net_weight_kg:.1f} kg) < Gross ({pl.total_gross_weight_kg:.1f} kg)"
         )
     if po:
-        po_curr = (getattr(po, "currency", None) or "USD").upper().strip()
-        inv_curr = (getattr(inv, "currency", None) or "USD").upper().strip()
-        if po_curr == inv_curr:
+        po_curr = (getattr(po, "currency", None) or "").upper().strip()
+        inv_curr = (getattr(inv, "currency", None) or "").upper().strip()
+        if po_curr and inv_curr and po_curr == inv_curr:
             passed_checks.append(f"Currency {po_curr} consistent across all documents")
 
         has_inco_disc = any(d.id == "DISC-INCOTERM" for d in findings)
         if not has_inco_disc and po.incoterms:
             passed_checks.append(f"Incoterms {po.incoterms} agreed on Buyer PO")
 
-    pol = getattr(packet, "corridor", None) or "INMUN1 -> USLAX"
-    if "->" in pol:
-        pol_code = pol.split("->")[0].strip()
-    else:
-        pol_code = "INMUN1"
-    passed_checks.append(f"Port of loading {pol_code} matches verified shipping corridor")
+    pol_val = (getattr(packet, "port_of_loading", None) or "").strip()
+    if not pol_val and getattr(packet, "corridor", None) and "->" in packet.corridor:
+        pol_val = packet.corridor.split("->")[0].strip()
+    if pol_val:
+        passed_checks.append(f"Port of loading declared: {pol_val}")
 
     return findings, passed_checks
+
+
+def _attach_evidence_to_findings(
+    findings: List[DiscrepancyItem],
+    evidence_pool: List[EvidenceSnippet],
+) -> None:
+    """Associates relevant EvidenceSnippets from the packet with each finding."""
+    key_map = {
+        "RULE-D01": ("carton", "ctns"),
+        "RULE-D02": ("weight", "net_wt", "gross_wt"),
+        "RULE-D03": ("gross_wt", "weight"),
+        "RULE-V01": ("rate", "price", "amend"),
+        "RULE-V02": ("qty", "quantity"),
+        "RULE-V05": ("qty", "overship", "amend"),
+        "RULE-V06": ("line_total", "total", "amend"),
+        "RULE-V03": ("incoterm",),
+        "RULE-C01": ("hsn", "hts", "hs"),
+        "RULE-C03": ("desc",),
+        "RULE-C04": ("amend",),
+        "RULE-C05": ("pcs_per_carton", "pallet", "alloc"),
+        "RULE-C06": ("freight", "incoterm"),
+        "RULE-C07": ("required_doc", "documents"),
+        "RULE-C02": ("lut", "gst", "tax"),
+        "RULE-C08": ("legacy", "copied"),
+    }
+    for f in findings:
+        matched: List[EvidenceSnippet] = []
+        prefixes = next((v for k, v in key_map.items() if f.rule_id.startswith(k)), ())
+        for ev in evidence_pool:
+            fld = ev.field.lower()
+            if any(p in fld for p in prefixes) or fld in (f.source_field_a.lower(), f.source_field_b.lower()):
+                matched.append(ev)
+        if matched:
+            f.evidence = matched[:4]
 
 
 def run_deterministic_audit(

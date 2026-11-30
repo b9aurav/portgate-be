@@ -27,42 +27,88 @@ AuditOverallStatus = Literal[
 ]
 
 
+class EvidenceSnippet(BaseModel):
+    """Short verbatim evidence snippet backed by page number and document source."""
+
+    field: str
+    snippet: str = Field(max_length=200)
+    page: int = 1
+    doc: Literal["po", "inv", "pl"] = "inv"
+
+
+class POAmendment(BaseModel):
+    """Approved commercial amendment attached to BuyerPO."""
+
+    amendment_ref: str
+    approval_date: Optional[str] = None
+    line_no: int = 1
+    approved_quantity: Optional[float] = None
+    approved_unit_price_usd: Optional[float] = None
+    approved_line_value_usd: Optional[float] = None
+    notes: Optional[str] = None
+
+
+class CartonAllocationGroup(BaseModel):
+    """Per-carton-range packing breakdown on Packing List."""
+
+    carton_range: Optional[str] = None
+    cartons: int = 0
+    pcs_per_carton: Optional[int] = None
+    total_pcs: Optional[int] = None
+
+
 class POLineItem(BaseModel):
     line_no: int
-    sku: str
+    sku: str = ""
+    part_number: Optional[str] = None
+    drawing_number: Optional[str] = None
     description: str
-    hts_code: str = Field(description="US HTS code on Buyer PO, e.g., 6302.21.5020")
+    hts_code: str = Field(default="", description="HS / HTS code on Buyer PO")
     quantity: float
     uom: str = "PCS"
     unit_price_usd: float
     total_usd: float
+    base_quantity: Optional[float] = None
+    base_unit_price_usd: Optional[float] = None
+    base_total_usd: Optional[float] = None
+    amendment_ref: Optional[str] = None
 
 
 class BuyerPO(BaseModel):
     po_number: str
-    buyer_name: str
-    supplier_name: Optional[str] = "Shreeji Textiles & Apparel Pvt. Ltd."
+    buyer_name: str = ""
+    supplier_name: Optional[str] = None
     vendor_name: Optional[str] = None
-    supplier_address: Optional[str] = "Plot 2301, GIDC Pandesara, Surat, Gujarat, 394221, IN"
-    po_date: str
-    incoterms: str = "FOB MUNDRA"
+    supplier_address: Optional[str] = None
+    po_date: str = ""
+    incoterms: str = ""
     incoterm: Optional[str] = None
-    currency: Optional[str] = "USD"
+    currency: Optional[str] = None
     quantity_tolerance_pct: float = 5.0
     line_items: List[POLineItem] = Field(default_factory=list)
     total_po_value_usd: float = 0.0
+    amendments: List[POAmendment] = Field(default_factory=list)
+    no_overshipment_allowed: bool = False
+    no_overshipment_statement: Optional[str] = None
+    pcs_per_carton: Optional[int] = None
+    cartons_per_pallet: Optional[int] = None
+    ispm15_required: Optional[bool] = None
+    required_documents: List[str] = Field(default_factory=list)
 
 
 class InvoiceLineItem(BaseModel):
     line_no: int
     po_line_ref: Optional[int] = None
+    part_number: Optional[str] = None
+    drawing_number: Optional[str] = None
     description: str
-    hsn_code: str = Field(description="Indian HSN code on Tally Invoice, e.g., 6302.21.00")
+    hsn_code: str = Field(default="", description="HSN/HS code on Commercial Invoice")
     quantity: float
     uom: str = "PCS"
     unit_price_usd: float
     total_usd: float
     match_confidence: Literal["HIGH", "MEDIUM", "REVIEW_REQUIRED"] = "HIGH"
+    match_method: Optional[str] = None
     carton_count: Optional[int] = None
     net_weight_kg: Optional[float] = None
     gross_weight_kg: Optional[float] = None
@@ -70,24 +116,27 @@ class InvoiceLineItem(BaseModel):
 
 class CommercialInvoice(BaseModel):
     invoice_number: str
-    invoice_date: str
-    exporter_name: str
-    exporter_street: Optional[str] = "Plot 2301, GIDC Pandesara"
-    exporter_city: Optional[str] = "Surat"
-    exporter_state: Optional[str] = "Gujarat"
-    exporter_postal: Optional[str] = "394221"
-    exporter_country_iso: Optional[str] = "IN"
+    invoice_date: str = ""
+    exporter_name: str = ""
+    exporter_street: Optional[str] = None
+    exporter_city: Optional[str] = None
+    exporter_state: Optional[str] = None
+    exporter_postal: Optional[str] = None
+    exporter_country_iso: Optional[str] = None
     exporter_address: Optional[str] = None
     exporter_gstin: Optional[str] = None
     exporter_iec: Optional[str] = None
-    export_tax_route: Literal["LUT_BOND", "IGST_PAYMENT", "UNKNOWN"] = "LUT_BOND"
+    export_tax_route: Literal["LUT_BOND", "IGST_PAYMENT", "UNKNOWN"] = "UNKNOWN"
     lut_arn_number: Optional[str] = None
     igst_amount_usd: Optional[float] = 0.0
     buyer_po_ref: Optional[str] = None
     buyer_po_number: Optional[str] = None
-    incoterms: Optional[str] = "FOB MUNDRA"
+    po_amendment_ref: Optional[str] = None
+    freight_insurance_statement: Optional[str] = None
+    legacy_description_note: Optional[str] = None
+    incoterms: Optional[str] = None
     incoterm: Optional[str] = None
-    currency: Optional[str] = "USD"
+    currency: Optional[str] = None
     total_cartons_declared: int = 0
     total_net_weight_kg: float = 0.0
     total_gross_weight_kg: float = 0.0
@@ -97,8 +146,11 @@ class CommercialInvoice(BaseModel):
 
 class PackingListCartonGroup(BaseModel):
     line_no: int
+    part_number: Optional[str] = None
+    drawing_number: Optional[str] = None
     description: str
     carton_count: int
+    pcs_per_carton: Optional[int] = None
     total_quantity: float
     uom: str = "PCS"
     net_weight_kg: float
@@ -107,21 +159,26 @@ class PackingListCartonGroup(BaseModel):
 
 class PackingList(BaseModel):
     pl_number: str
-    invoice_ref: str
+    invoice_ref: str = ""
     total_cartons: int = 0
     total_quantity: float = 0.0
     total_net_weight_kg: float = 0.0
     total_gross_weight_kg: float = 0.0
+    pallet_count: Optional[int] = None
+    ispm15_stated: Optional[bool] = None
+    port_of_discharge: Optional[str] = None
+    carton_allocations: List[CartonAllocationGroup] = Field(default_factory=list)
     items: List[PackingListCartonGroup] = Field(default_factory=list)
 
 
 class ShipmentPacket(BaseModel):
-    shipment_id: str = "SHP-2026-8841"
-    corridor: str = "INMUN1 -> USLAX"
-    port_of_loading: Optional[str] = "INMUN1"
-    port_of_discharge: Optional[str] = "USLAX"
-    importer_city_state: Optional[str] = "Los Angeles, CA"
+    shipment_id: str = ""
+    corridor: str = ""
+    port_of_loading: Optional[str] = None
+    port_of_discharge: Optional[str] = None
+    importer_city_state: Optional[str] = None
     buyer_po: Optional[BuyerPO] = None
     commercial_invoice: CommercialInvoice
     packing_list: PackingList
+    evidence_snippets: List[EvidenceSnippet] = Field(default_factory=list)
 

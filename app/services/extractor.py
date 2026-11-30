@@ -21,10 +21,13 @@ from typing import Any, Optional
 from app import config
 from app.schemas.domain import (
     BuyerPO,
+    CartonAllocationGroup,
     CommercialInvoice,
+    EvidenceSnippet as DomainEvidenceSnippet,
     InvoiceLineItem,
     PackingList,
     PackingListCartonGroup,
+    POAmendment,
     POLineItem,
     ShipmentPacket,
 )
@@ -62,64 +65,34 @@ def _get_client():
 # System Prompt (Updated with Explicit LUT ARN Header Extraction Rules)
 # ---------------------------------------------------------------------------
 _SYSTEM_PROMPT = """\
-You are a senior global trade-document parser and cross-border customs extraction engine, with deep specialisation in India-to-US (Tally Prime / GST / LUT) and global export corridors.
+You are a senior global trade-document parser and cross-border customs extraction engine.
 
 You will receive up to three trade documents (as PDFs or structured reference context):
-  1. Buyer Purchase Order (from a buyer ERP such as NetSuite, SAP, or ApparelMagic)
-  2. Exporter Commercial Invoice (from Tally Prime, Zoho, SAP, or local exporter ERP)
+  1. Buyer Purchase Order
+  2. Exporter Commercial Invoice
   3. Exporter Packing List
 
 Your SOLE task is to EXTRACT verbatim data and SEMANTICALLY ALIGN line items across documents.
-You must NEVER perform arithmetic, recalculate line totals, fix typos, or issue any compliance verdict.
+You must NEVER perform arithmetic, recalculate line totals, fix typos, fill missing ports/tax claims, or issue any compliance verdict.
 
 ════════════════════════════════════════════════════════════
 1. VERBATIM EXTRACTION & ANTI-AUTO-CORRECTION RULES (CRITICAL)
 ════════════════════════════════════════════════════════════
-• NEVER compute `line_total` as `quantity * rate`. Always extract the EXACT printed number in the Amount/Total column, even if it is mathematically wrong (e.g., if 500 × $9.50 prints as "$4,850.00", you MUST extract 4850.00).
-• Capture HSN / SAC / HTS / HS codes EXACTLY as printed on each respective document, including dots or spaces. Do NOT normalise or copy the PO's code onto the Invoice.
-• Capture Units of Measure (UOM) verbatim as printed on each document (e.g., "PCS", "SETS", "SQM", "NOS", "KGS").
+• NEVER compute `line_total` as `quantity * rate`. Always extract the EXACT printed number in the Amount/Total column, even if mathematically inconsistent.
+• NEVER invent or default missing fields:
+    - Do NOT invent ports or UN/LOCODEs (`INMUN1`, `USLAX`) if the document writes `Mundra Port` or `New York / New Jersey` or omits them; extract the printed place name verbatim or `""`.
+    - Do NOT invent `export_tax_route="LUT_BOND"` unless the invoice explicitly mentions LUT, Bond, or IGST 0%; otherwise set `"UNKNOWN"`.
+    - Capture `po_amendment_ref` on the invoice verbatim (e.g. `"CCA-01"`, or `"Not stated"` if printed as Not stated).
+• Always capture `line_no`, `part_number`, and `drawing_number` from the part/drawing column of each line on PO, Invoice, and Packing List EVEN WHEN the `desc` column is generic (e.g. `"Auto Parts"`).
+• Extract Buyer PO amendments (`po_amendments`: `amendment_ref`, `approval_date`, `line_no`, `approved_quantity`, `approved_unit_price`, `approved_line_value`, `notes`), any no-over-shipment statement (`no_overshipment_allowed`, `no_overshipment_statement`), PO packing terms (`po_pcs_per_carton`, `po_cartons_per_pallet`, `po_ispm15_required`), `required_documents`, `freight_insurance_statement`, `legacy_description_note`, Packing List carton allocations (`pl_carton_allocations`), `pl_pallet_count`, and `pl_ispm15_stated`.
+• Include short verbatim `evidence_snippets` (each <= 200 chars, with `field`, `snippet`, 1-based `page`, and `doc` in `po`/`inv`/`pl`) backing key header and line fields.
 
 ════════════════════════════════════════════════════════════
-2. COMMERCIAL INVOICE RULES (TALLY PRIME & INDIAN GST/LUT)
+2. COMMERCIAL INVOICE RULES
 ════════════════════════════════════════════════════════════
-Exporters (especially on Tally Prime) frequently print tax rows, declarations, and sub-totals inside the main line-item table grid.
-
-DO NOT EXTRACT THESE AS PRODUCT LINE ITEMS (`inv_lines`):
-─────────────────────────────────────────────────────────
-• Tax / Duty rows inside the item grid:
-    - "IGST @ 0%", "IGST @ 18%", "CGST", "SGST", "VAT", "Export Duty"
-    - "Export Under LUT", "Supply meant for export under Bond/LUT", "ARN:"
-    - "Freight", "Insurance", "Rounding Off", "Less: Discount"
-    - "E.&O.E." or "E. & O. E."
-• Sub-total rows, "Total" summary rows, HSN/SAC tax-summary sub-tables at the bottom of the invoice, bank detail blocks, or "Authorised Signatory" blocks.
-
-DO EXPLICITLY CAPTURE THESE INTO INVOICE HEADER METADATA (`metadata`):
-─────────────────────────────────────────────────────────
-• Even though tax/LUT rows are excluded from `inv_lines`, inspect header/declaration/footer blocks to extract:
-    - Invoice No, Invoice Date, Buyer PO Reference, Incoterms, Currency
-    - Port of Loading, Port of Discharge, Country of Origin
-    - Exporter Tax/Customs IDs: GSTIN, IEC
-    - Indian Export Tax Route (`export_tax_route`):
-        * If invoice states "Export Under LUT", "Supply meant for export under Bond/LUT", or shows "IGST @ 0%", set `export_tax_route` = "LUT_BOND".
-        * If invoice shows actual IGST tax payment charged/collected, set `export_tax_route` = "IGST_PAYMENT".
-        * Default to "LUT_BOND" for zero-rated Indian exports.
-    - LUT Application Reference Number (`exporter_lut_arn`):
-        * Search headers, LUT declaration boxes, or LUT notes for an ARN string starting with "ARN:" or "AD..." (e.g., "AD240426009182Z").
-        * If NO valid ARN is found on an LUT invoice, return an empty string `""` so the downstream rules engine can flag the missing LUT ARN.
-    - Printed Header Totals: Total Invoice Value, Total Cartons, Total Net Weight (KG), Total Gross Weight (KG).
-
-DO CAPTURE THESE INTO `inv_lines`:
-─────────────────────────────────────────────────────────
-• Product rows only: original printed `description`, `hsn`, `qty`, `rate`, `line_total`.
-• Weight & Carton Statement (often printed in a separate sub-table at the bottom of Tally invoices): attach `net_wt_kg`, `gross_wt_kg`, and `ctns` to the corresponding product line.
-
-════════════════════════════════════════════════════════════
-3. CROSS-DOCUMENT SEMANTIC ALIGNMENT
-════════════════════════════════════════════════════════════
-• Each entry in `inv_lines` must correspond to the SAME product in `po_lines` at the same index `idx`.
-• Match line items semantically by product description, even when wording differs between PO and Invoice.
-• Order `inv_lines` so that `inv_lines[i]` matches `po_lines[i]`.
-• If the packing list itemizes lines, align `pl_lines[i]` with `inv_lines[i]`.
+DO NOT EXTRACT TAX/SUBTOTAL ROWS AS PRODUCT LINE ITEMS (`inv_lines`):
+• Ignore tax/duty rows ("IGST @ 0%", "IGST @ 18%", "CGST", "SGST", "VAT", "Export Under LUT/Bond", "E.&O.E.") and summary/subtotal rows inside `inv_lines`.
+• Extract header totals cleanly into `metadata` (`invoice_total_declared_usd`, `total_cartons_declared`, `total_net_weight_declared_kg`, `total_gross_weight_declared_kg`, `exporter_lut_arn`, `export_tax_route`).
 """
 
 
@@ -270,50 +243,142 @@ def extract_shipment_packet(
 # ---------------------------------------------------------------------------
 # Conversion: ExtractedShipmentPacket -> ShipmentPacket (Domain Model)
 # ---------------------------------------------------------------------------
+def _latest_amendment_for_line(
+    amendments: list[Any],
+    line_no: int,
+) -> Optional[Any]:
+    """Returns the latest approved commercial amendment targeting `line_no`."""
+    matching = [a for a in amendments if int(getattr(a, "line_no", 1) or 1) == line_no]
+    if not matching:
+        return None
+    # Preserve deterministic ordering: sort by approval_date if populated, keeping latest entry last
+    matching.sort(key=lambda a: (getattr(a, "approval_date", None) or ""))
+    return matching[-1]
+
+
 def extracted_to_shipment_packet(
     extracted: ExtractedShipmentPacket,
     tolerance_pct: float = 5.0,
     shipment_id: Optional[str] = None,
 ) -> ShipmentPacket:
     """
-    Transforms Gemini's raw extraction object into the domain ShipmentPacket.
-    Guarantees null-safety across ragged line items and missing header fields.
+    Transforms Gemini's raw extraction object into the domain ShipmentPacket
+    using ONLY extracted document data (never inventing ports, tax routes, or addresses).
+    Applies the latest approved PO amendment per line when present.
     """
     meta = extracted.metadata
+    raw_amendments = getattr(meta, "po_amendments", None) or []
 
-    po_line_items = [
-        POLineItem(
-            line_no=idx + 1,
-            sku=po.sku or f"SKU-{idx + 1}",
-            description=po.desc or "Product",
-            hts_code=po.hts or "6109.10.00",
-            quantity=float(po.qty or 0),
-            uom="PCS",
-            unit_price_usd=float(po.price or 0.0),
-            total_usd=float(po.qty or 0) * float(po.price or 0.0),
+    po_line_items: list[POLineItem] = []
+    for idx, po in enumerate(extracted.po_lines or []):
+        line_no = int(po.line_no if getattr(po, "line_no", None) is not None else (idx + 1))
+        base_qty = float(po.qty or 0)
+        base_price = float(po.price or 0.0)
+        base_total = (
+            float(po.line_value)
+            if getattr(po, "line_value", None) is not None
+            else round(base_qty * base_price, 2)
         )
-        for idx, po in enumerate(extracted.po_lines or [])
+
+        latest_amend = _latest_amendment_for_line(raw_amendments, line_no)
+        if latest_amend is not None:
+            approved_qty = float(
+                latest_amend.approved_quantity
+                if getattr(latest_amend, "approved_quantity", None) is not None
+                else base_qty
+            )
+            approved_price = float(
+                latest_amend.approved_unit_price
+                if getattr(latest_amend, "approved_unit_price", None) is not None
+                else base_price
+            )
+            approved_total = float(
+                latest_amend.approved_line_value
+                if getattr(latest_amend, "approved_line_value", None) is not None
+                else round(approved_qty * approved_price, 2)
+            )
+            amend_ref = getattr(latest_amend, "amendment_ref", None)
+        else:
+            approved_qty = base_qty
+            approved_price = base_price
+            approved_total = base_total
+            amend_ref = None
+
+        part_no = getattr(po, "part_number", None) or (po.sku or None)
+        po_line_items.append(
+            POLineItem(
+                line_no=line_no,
+                sku=po.sku or (part_no or f"LINE-{line_no}"),
+                part_number=part_no,
+                drawing_number=getattr(po, "drawing_number", None),
+                description=po.desc or "",
+                hts_code=po.hts or "",
+                quantity=approved_qty,
+                uom="PCS",
+                unit_price_usd=approved_price,
+                total_usd=approved_total,
+                base_quantity=base_qty,
+                base_unit_price_usd=base_price,
+                base_total_usd=base_total,
+                amendment_ref=amend_ref,
+            )
+        )
+
+    domain_amendments = [
+        POAmendment(
+            amendment_ref=a.amendment_ref,
+            approval_date=a.approval_date,
+            line_no=a.line_no,
+            approved_quantity=float(a.approved_quantity) if a.approved_quantity is not None else None,
+            approved_unit_price_usd=float(a.approved_unit_price) if a.approved_unit_price is not None else None,
+            approved_line_value_usd=float(a.approved_line_value) if a.approved_line_value is not None else None,
+            notes=a.notes,
+        )
+        for a in raw_amendments
     ]
 
+    exporter_parts = [
+        p.strip()
+        for p in (
+            meta.exporter_street,
+            meta.exporter_city,
+            meta.exporter_state,
+            meta.exporter_postal,
+            meta.exporter_country_iso,
+        )
+        if p and p.strip()
+    ]
+    exporter_addr = ", ".join(exporter_parts) if exporter_parts else None
+
     buyer_po = BuyerPO(
-        po_number=meta.po_number or "PO-UNKNOWN",
-        buyer_name=meta.importer_name or "Pacific Coast Retail Group LLC",
-        supplier_name=meta.exporter_name or "Shreeji Textiles & Apparel Pvt. Ltd.",
-        supplier_address=f"{meta.exporter_street or 'Plot 2301, GIDC Pandesara'}, {meta.exporter_city or 'Surat'}, {meta.exporter_state or 'Gujarat'}, {meta.exporter_postal or '394221'}, {meta.exporter_country_iso or 'IN'}",
-        po_date=meta.invoice_date or "14-Oct-2026",
-        incoterms=meta.po_incoterm or meta.incoterm or "FOB Mundra",
-        currency=getattr(meta, "po_currency", "USD") or getattr(meta, "currency", "USD") or "USD",
+        po_number=meta.po_number or "",
+        buyer_name=meta.importer_name or "",
+        supplier_name=meta.exporter_name or None,
+        supplier_address=exporter_addr,
+        po_date=getattr(meta, "po_date", None) or meta.invoice_date or "",
+        incoterms=meta.po_incoterm or meta.incoterm or "",
+        incoterm=meta.po_incoterm or None,
+        currency=getattr(meta, "po_currency", None) or getattr(meta, "currency", None) or None,
         quantity_tolerance_pct=tolerance_pct,
         line_items=po_line_items,
         total_po_value_usd=sum(p.total_usd for p in po_line_items),
+        amendments=domain_amendments,
+        no_overshipment_allowed=bool(getattr(meta, "no_overshipment_allowed", False)),
+        no_overshipment_statement=getattr(meta, "no_overshipment_statement", None),
+        pcs_per_carton=getattr(meta, "po_pcs_per_carton", None),
+        cartons_per_pallet=getattr(meta, "po_cartons_per_pallet", None),
+        ispm15_required=getattr(meta, "po_ispm15_required", None),
+        required_documents=list(getattr(meta, "required_documents", None) or []),
     )
 
     inv_line_items = [
         InvoiceLineItem(
-            line_no=idx + 1,
-            po_line_ref=idx + 1,
-            description=line.desc or "Goods",
-            hsn_code=line.hsn or "6109.10.00",
+            line_no=int(line.line_no if getattr(line, "line_no", None) is not None else (idx + 1)),
+            po_line_ref=None,  # Resolved deterministically in linter matching (A2)
+            part_number=getattr(line, "part_number", None),
+            drawing_number=getattr(line, "drawing_number", None),
+            description=line.desc or "",
+            hsn_code=line.hsn or "",
             quantity=float(line.qty or 0),
             uom="PCS",
             unit_price_usd=float(line.rate or 0.0),
@@ -322,18 +387,18 @@ def extracted_to_shipment_packet(
                 if line.line_total is not None
                 else (line.qty or 0) * (line.rate or 0.0)
             ),
-            carton_count=int(getattr(line, "ctns", 0) or 0) if getattr(line, "ctns", None) is not None else None,
-            net_weight_kg=float(getattr(line, "net_wt_kg", 0.0) or 0.0) if getattr(line, "net_wt_kg", None) is not None else None,
-            gross_weight_kg=float(getattr(line, "gross_wt_kg", 0.0) or 0.0) if getattr(line, "gross_wt_kg", None) is not None else None,
+            carton_count=int(getattr(line, "ctns", 0) or 0) if getattr(line, "ctns", None) else None,
+            net_weight_kg=float(getattr(line, "net_wt_kg", 0.0) or 0.0) if getattr(line, "net_wt_kg", None) else None,
+            gross_weight_kg=float(getattr(line, "gross_wt_kg", 0.0) or 0.0) if getattr(line, "gross_wt_kg", None) else None,
         )
         for idx, line in enumerate(extracted.inv_lines or [])
     ]
 
-    tax_route = getattr(meta, "export_tax_route", "LUT_BOND") or "LUT_BOND"
-    if str(tax_route).upper() not in ("LUT_BOND", "IGST_PAYMENT"):
-        tax_route = "LUT_BOND"
+    tax_route_raw = str(getattr(meta, "export_tax_route", "UNKNOWN") or "UNKNOWN").upper()
+    if tax_route_raw not in ("LUT_BOND", "IGST_PAYMENT", "UNKNOWN"):
+        tax_route_raw = "UNKNOWN"
+    tax_route: Any = tax_route_raw
 
-    # Robust Commercial Invoice carton total resolution
     inv_lines_ctns_sum = sum(int(getattr(l, "ctns", 0) or 0) for l in (extracted.inv_lines or []))
     meta_inv_ctns = getattr(meta, "total_cartons_declared", None)
     total_inv_cartons = (
@@ -342,83 +407,150 @@ def extracted_to_shipment_packet(
         else inv_lines_ctns_sum
     )
 
-    inv_po_ref = getattr(meta, "buyer_po_ref", None) or meta.po_number or "PO-UNKNOWN"
+    inv_lines_net = sum(float(getattr(l, "net_wt_kg", 0.0) or 0.0) for l in (extracted.inv_lines or []))
+    inv_lines_gross = sum(float(getattr(l, "gross_wt_kg", 0.0) or 0.0) for l in (extracted.inv_lines or []))
+    inv_net_total = (
+        inv_lines_net
+        if inv_lines_net > 0
+        else float(getattr(meta, "total_net_weight_declared_kg", 0.0) or 0.0)
+    )
+    inv_gross_total = (
+        inv_lines_gross
+        if inv_lines_gross > 0
+        else float(getattr(meta, "total_gross_weight_declared_kg", 0.0) or 0.0)
+    )
+    inv_value_sum = sum(float(getattr(l, "line_total", 0.0) or 0.0) for l in (extracted.inv_lines or []))
+    meta_inv_val = getattr(meta, "invoice_total_declared_usd", None)
+    inv_value_total = float(meta_inv_val) if meta_inv_val is not None else inv_value_sum
+
+    inv_po_ref = getattr(meta, "buyer_po_ref", None) or (meta.po_number or None)
 
     commercial_invoice = CommercialInvoice(
-        invoice_number=meta.invoice_no or "INV-UNKNOWN",
-        invoice_date=meta.invoice_date or "14-Oct-2026",
-        exporter_name=meta.exporter_name or "Exporter",
-        exporter_street=meta.exporter_street or "Plot 2301, GIDC Pandesara",
-        exporter_city=meta.exporter_city or "Surat",
-        exporter_state=meta.exporter_state or "Gujarat",
-        exporter_postal=meta.exporter_postal or "394221",
-        exporter_country_iso=meta.exporter_country_iso or "IN",
-        exporter_address=f"{meta.exporter_street or 'Plot 2301, GIDC Pandesara'}, {meta.exporter_city or 'Surat'}, {meta.exporter_state or 'Gujarat'}, {meta.exporter_postal or '394221'}, {meta.exporter_country_iso or 'IN'}",
+        invoice_number=meta.invoice_no or "",
+        invoice_date=meta.invoice_date or "",
+        exporter_name=meta.exporter_name or "",
+        exporter_street=meta.exporter_street or None,
+        exporter_city=meta.exporter_city or None,
+        exporter_state=meta.exporter_state or None,
+        exporter_postal=meta.exporter_postal or None,
+        exporter_country_iso=meta.exporter_country_iso or None,
+        exporter_address=exporter_addr,
         exporter_gstin=meta.exporter_gstin or None,
         exporter_iec=meta.exporter_iec or None,
         export_tax_route=tax_route,
         lut_arn_number=meta.exporter_lut_arn or None,
         buyer_po_ref=inv_po_ref,
         buyer_po_number=inv_po_ref,
-        incoterms=meta.incoterm or "FOB MUNDRA",
-        incoterm=meta.incoterm or "FOB MUNDRA",
-        currency=getattr(meta, "currency", "USD") or "USD",
+        po_amendment_ref=getattr(meta, "po_amendment_ref", None),
+        freight_insurance_statement=getattr(meta, "freight_insurance_statement", None),
+        legacy_description_note=getattr(meta, "legacy_description_note", None),
+        incoterms=meta.incoterm or None,
+        incoterm=meta.incoterm or None,
+        currency=getattr(meta, "currency", None) or None,
         total_cartons_declared=total_inv_cartons,
-        total_net_weight_kg=sum(float(getattr(l, "net_wt_kg", 0.0) or 0.0) for l in (extracted.inv_lines or [])),
-        total_gross_weight_kg=sum(float(getattr(l, "gross_wt_kg", 0.0) or 0.0) for l in (extracted.inv_lines or [])),
-        total_invoice_value_usd=sum(float(getattr(l, "line_total", 0.0) or 0.0) for l in (extracted.inv_lines or [])),
+        total_net_weight_kg=inv_net_total,
+        total_gross_weight_kg=inv_gross_total,
+        total_invoice_value_usd=inv_value_total,
         line_items=inv_line_items,
     )
 
-    pl_items = [
-        PackingListCartonGroup(
-            line_no=idx + 1,
-            description=line.desc or f"Carton Group #{idx + 1}",
-            carton_count=int(getattr(line, "ctns", 10) or 10),
-            total_quantity=float(
-                (extracted.inv_lines[idx].qty or 0)
-                if idx < len(extracted.inv_lines or [])
-                else 0.0
-            ),
-            uom="PCS",
-            net_weight_kg=float(getattr(line, "net_wt_kg", 100.0) or 100.0),
-            gross_weight_kg=float(getattr(line, "gross_wt_kg", 110.0) or 110.0),
+    pl_items: list[PackingListCartonGroup] = []
+    for idx, line in enumerate(extracted.pl_lines or []):
+        line_qty = float(getattr(line, "qty", 0) or 0)
+        if line_qty <= 0 and getattr(meta, "pl_carton_allocations", None):
+            line_qty = float(
+                sum(
+                    (alloc.total_pcs if alloc.total_pcs is not None else alloc.cartons * (alloc.pcs_per_carton or 0))
+                    for alloc in meta.pl_carton_allocations
+                )
+            )
+        if line_qty <= 0 and idx < len(extracted.inv_lines or []):
+            line_qty = float(extracted.inv_lines[idx].qty or 0)
+        pl_items.append(
+            PackingListCartonGroup(
+                line_no=int(line.line_no if getattr(line, "line_no", None) is not None else (idx + 1)),
+                part_number=getattr(line, "part_number", None),
+                drawing_number=getattr(line, "drawing_number", None),
+                description=line.desc or "",
+                carton_count=int(getattr(line, "ctns", 0) or 0),
+                pcs_per_carton=getattr(line, "pcs_per_carton", None),
+                total_quantity=line_qty,
+                uom="PCS",
+                net_weight_kg=float(getattr(line, "net_wt_kg", 0.0) or 0.0),
+                gross_weight_kg=float(getattr(line, "gross_wt_kg", 0.0) or 0.0),
+            )
         )
-        for idx, line in enumerate(extracted.pl_lines or [])
-    ]
 
-    # Robust Packing List carton total resolution
     pl_lines_ctns_sum = sum(p.carton_count for p in pl_items)
     meta_pl_ctns = getattr(meta, "total_cartons", None)
     total_pl_cartons = (
         int(meta_pl_ctns)
         if (meta_pl_ctns is not None and int(meta_pl_ctns) > 0)
-        else (pl_lines_ctns_sum or 100)
+        else pl_lines_ctns_sum
     )
 
+    pl_lines_net = sum(float(getattr(l, "net_wt_kg", 0.0) or 0.0) for l in (extracted.pl_lines or []))
+    pl_lines_gross = sum(float(getattr(l, "gross_wt_kg", 0.0) or 0.0) for l in (extracted.pl_lines or []))
+    pl_net_total = (
+        pl_lines_net
+        if pl_lines_net > 0
+        else float(getattr(meta, "pl_total_net_weight_kg", 0.0) or 0.0)
+    )
+    pl_gross_total = (
+        pl_lines_gross
+        if pl_lines_gross > 0
+        else float(getattr(meta, "pl_total_gross_weight_kg", 0.0) or 0.0)
+    )
+
+    domain_allocs = [
+        CartonAllocationGroup(
+            carton_range=a.carton_range,
+            cartons=a.cartons,
+            pcs_per_carton=a.pcs_per_carton,
+            total_pcs=a.total_pcs,
+        )
+        for a in (getattr(meta, "pl_carton_allocations", None) or [])
+    ]
+
     packing_list = PackingList(
-        pl_number=meta.packing_list_no or "PL-UNKNOWN",
-        invoice_ref=meta.invoice_no or "INV-UNKNOWN",
+        pl_number=meta.packing_list_no or "",
+        invoice_ref=meta.invoice_no or "",
         total_cartons=total_pl_cartons,
         total_quantity=sum(p.total_quantity for p in pl_items),
-        total_net_weight_kg=sum(float(getattr(l, "net_wt_kg", 0.0) or 0.0) for l in (extracted.pl_lines or [])),
-        total_gross_weight_kg=sum(float(getattr(l, "gross_wt_kg", 0.0) or 0.0) for l in (extracted.pl_lines or [])),
+        total_net_weight_kg=pl_net_total,
+        total_gross_weight_kg=pl_gross_total,
+        pallet_count=getattr(meta, "pl_pallet_count", None),
+        ispm15_stated=getattr(meta, "pl_ispm15_stated", None),
+        port_of_discharge=getattr(meta, "pl_port_of_discharge", None),
+        carton_allocations=domain_allocs,
         items=pl_items,
     )
 
-    pol = (meta.port_of_loading or "INMUN1").strip()
-    pod = (meta.port_of_discharge or "USLAX").strip()
-    city_state = (meta.importer_city_state or "").strip() or ("Los Angeles, CA" if pod.upper() == "USLAX" else "")
+    pol = (meta.port_of_loading or "").strip() or None
+    pod = (meta.port_of_discharge or "").strip() or None
+    corridor = f"{pol} -> {pod}" if (pol and pod) else (pol or pod or "")
+    city_state = (meta.importer_city_state or "").strip() or None
+
+    evidence = [
+        DomainEvidenceSnippet(
+            field=ev.field,
+            snippet=(ev.snippet or "")[:200],
+            page=max(1, int(ev.page or 1)),
+            doc=ev.doc,
+        )
+        for ev in (getattr(meta, "evidence_snippets", None) or [])
+    ]
 
     return ShipmentPacket(
-        shipment_id=shipment_id or meta.shipment_ref or "SHP-2026-8841",
-        corridor=f"{pol} -> {pod}",
+        shipment_id=shipment_id or meta.shipment_ref or "SHP-PENDING",
+        corridor=corridor,
         port_of_loading=pol,
         port_of_discharge=pod,
         importer_city_state=city_state,
         buyer_po=buyer_po,
         commercial_invoice=commercial_invoice,
         packing_list=packing_list,
+        evidence_snippets=evidence,
     )
 
 
