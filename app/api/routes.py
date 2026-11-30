@@ -87,19 +87,34 @@ def verify_supabase_token(jwt_token: str) -> str:
         ) from exc
 
 
+_SANDBOX_WORKSPACE_RE = re.compile(r"^sandbox_[A-Za-z0-9_-]{3,64}$")
+
+
+def _validate_sandbox_workspace(raw_ws: Optional[str]) -> str:
+    """Validates non-default X-Workspace-Id format, rejecting 'sandbox_default' or malformed IDs."""
+    ws = (raw_ws or "").strip()
+    if not ws or ws == "sandbox_default" or not _SANDBOX_WORKSPACE_RE.match(ws):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid sandbox workspace ID (X-Workspace-Id). Provide a valid workspace ID or Bearer token.",
+        )
+    return ws
+
+
 async def get_current_owner_id(
     authorization: Optional[str] = Header(default=None),
     x_workspace_id: Optional[str] = Header(default=None, alias="X-Workspace-Id"),
 ) -> str:
     """
-    Resolves the workspace owner:
+    Resolves the workspace owner strictly (fail-closed D1):
     1. If Authorization: Bearer <token> is present, verifies Supabase JWT -> user_<uuid>.
-    2. If Authorization token is valid, returns user_<uuid>.
-    3. If Authorization token is invalid or expired:
-       - If X-Workspace-Id is provided (e.g. sandbox_<uuid>), falls back to sandbox
-         so anonymous demo visitors with stale browser sessions are never locked out.
-       - If no X-Workspace-Id was provided (explicit authenticated caller), raises 401.
-    4. If Authorization header is absent, falls back to X-Workspace-Id or sandbox_default.
+    2. If Authorization token is invalid/expired:
+       - If valid non-default X-Workspace-Id (sandbox_<uuid>) is provided, falls back to sandbox
+         so stale browser JWTs do not lock out active sandbox demo sessions.
+       - Otherwise raises 401 Unauthorized.
+    3. If Authorization header is absent:
+       - Requires a valid non-default X-Workspace-Id (sandbox_<uuid>); 'sandbox_default' or malformed -> 400.
+       - If neither header is supplied -> raises 401 Unauthorized.
     """
     if authorization and authorization.strip():
         auth_val = authorization.strip()
@@ -108,25 +123,29 @@ async def get_current_owner_id(
             try:
                 return verify_supabase_token(token)
             except HTTPException:
-                if x_workspace_id and x_workspace_id.strip().startswith("sandbox_"):
+                if x_workspace_id and x_workspace_id.strip():
+                    ws = _validate_sandbox_workspace(x_workspace_id)
                     logger.warning(
                         "Bearer token invalid/expired; falling back to sandbox workspace '%s'",
-                        x_workspace_id.strip(),
+                        ws,
                     )
-                    return x_workspace_id.strip()
+                    return ws
                 raise
         else:
-            if x_workspace_id and x_workspace_id.strip().startswith("sandbox_"):
-                return x_workspace_id.strip()
+            if x_workspace_id and x_workspace_id.strip():
+                return _validate_sandbox_workspace(x_workspace_id)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or expired authentication token",
             )
 
-    if x_workspace_id and x_workspace_id.strip():
-        return x_workspace_id.strip()
+    if x_workspace_id is not None:
+        return _validate_sandbox_workspace(x_workspace_id)
 
-    return "sandbox_default"
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Workspace authentication required. Provide Authorization Bearer token or X-Workspace-Id.",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -276,11 +295,9 @@ async def health():
 @router.get(
     "/api/shipments",
     response_model=list[ShipmentListItem],
-    summary="List all active shipment audit sessions for Buyer Queue Dashboard (scoped to sandbox owner)",
+    summary="List all active shipment audit sessions for Buyer Queue Dashboard (scoped to workspace owner)",
 )
 def list_shipments(owner_id: str = Depends(get_current_owner_id)) -> list[ShipmentListItem]:
-    if not isinstance(owner_id, str):
-        owner_id = "sandbox_default"
     return session_store.list_shipments(owner_id=owner_id)
 
 
@@ -289,8 +306,6 @@ def list_shipments(owner_id: str = Depends(get_current_owner_id)) -> list[Shipme
     summary="Delete a shipment audit session",
 )
 def delete_shipment(token: str, owner_id: str = Depends(get_current_owner_id)):
-    if not isinstance(owner_id, str):
-        owner_id = "sandbox_default"
     success = session_store.delete_session(token=token, owner_id=owner_id)
     if not success:
         raise HTTPException(
@@ -306,8 +321,6 @@ def delete_shipment(token: str, owner_id: str = Depends(get_current_owner_id)):
     summary="Fetch shipment audit session for Buyer Workbench (authenticated / workspace-scoped)",
 )
 def get_shipment(token: str, owner_id: str = Depends(get_current_owner_id)) -> AuditResponse:
-    if not isinstance(owner_id, str):
-        owner_id = "sandbox_default"
     session = session_store.get_session(token)
     if not session:
         raise HTTPException(
@@ -315,7 +328,7 @@ def get_shipment(token: str, owner_id: str = Depends(get_current_owner_id)) -> A
             detail="Shipment session not found.",
         )
     actual_owner = session_store.get_owner(token)
-    if token != "shreeji-po-9921" and actual_owner and actual_owner != owner_id:
+    if not actual_owner or actual_owner != owner_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Shipment session not found.",
@@ -332,8 +345,6 @@ def reopen_shipment(
     token: str,
     owner_id: str = Depends(get_current_owner_id),
 ) -> AuditResponse:
-    if not isinstance(owner_id, str):
-        owner_id = "sandbox_default"
     try:
         updated = session_store.reopen_shipment(token=token, owner_id=owner_id)
         return updated
@@ -365,8 +376,6 @@ def extend_expiry(
     days: int = Query(7, ge=1, le=30),
     owner_id: str = Depends(get_current_owner_id),
 ) -> AuditResponse:
-    if not isinstance(owner_id, str):
-        owner_id = "sandbox_default"
     try:
         updated = session_store.extend_link_expiry(token=token, owner_id=owner_id, days=days)
         return updated
@@ -398,8 +407,6 @@ def rotate_magic_link(
     revoke: bool = Query(False, description="Set True to revoke without generating new link"),
     owner_id: str = Depends(get_current_owner_id),
 ) -> AuditResponse:
-    if not isinstance(owner_id, str):
-        owner_id = "sandbox_default"
     try:
         updated = session_store.rotate_magic_link(token=token, owner_id=owner_id, revoke=revoke)
         return updated
@@ -430,8 +437,6 @@ def mint_supplier_link(
     token: str,
     owner_id: str = Depends(get_current_owner_id),
 ) -> AuditResponse:
-    if not isinstance(owner_id, str):
-        owner_id = "sandbox_default"
     try:
         return session_store.rotate_magic_link(token=token, owner_id=owner_id, revoke=False)
     except KeyError:
@@ -457,8 +462,6 @@ def mint_supplier_link(
     summary="Reset sandbox workspace to fresh initial demo state",
 )
 def reset_workspace(owner_id: str = Depends(get_current_owner_id)):
-    if not isinstance(owner_id, str):
-        owner_id = "sandbox_default"
     session_store.reset_workspace(owner_id=owner_id)
     return {
         "status": "success",
@@ -483,12 +486,7 @@ async def claim_workspace(
     token = authorization.strip()[7:].strip()
     user_owner_id = verify_supabase_token(token)
 
-    sandbox_owner_id = x_workspace_id.strip() if x_workspace_id else "sandbox_default"
-    if not sandbox_owner_id.startswith("sandbox_"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid sandbox workspace ID. Only unauthenticated sandbox sessions ('sandbox_*') can be claimed.",
-        )
+    sandbox_owner_id = _validate_sandbox_workspace(x_workspace_id)
     claimed_count = session_store.claim_sandbox_workspace(
         sandbox_owner_id=sandbox_owner_id,
         user_owner_id=user_owner_id,
@@ -518,8 +516,6 @@ async def audit(
     cf_turnstile_token: Annotated[Optional[str], Form()] = None,
     owner_id: str = Depends(get_current_owner_id),
 ) -> AuditResponse:
-    if not isinstance(owner_id, str):
-        owner_id = "sandbox_default"
 
     await _enforce_max_upload_file_count(request)
 
@@ -800,32 +796,32 @@ async def patch_discrepancy(
     token: str,
     discrepancy_id: str,
     req: PatchResolutionRequest,
-    owner_id: str = Depends(get_current_owner_id),
+    authorization: Optional[str] = Header(default=None),
     x_workspace_id: Optional[str] = Header(default=None, alias="X-Workspace-Id"),
 ) -> AuditResponse:
-    if not isinstance(owner_id, str):
-        owner_id = "sandbox_default"
-
-    workbench_session = session_store.get_session(token)
-    supplier_session = None if workbench_session else session_store.get_session_by_supplier_token(token)
-    if supplier_session is not None:
-        _check_supplier_magic_link_active(supplier_session)
-    resolved_session = workbench_session or supplier_session
-    if not resolved_session:
-        _check_supplier_magic_link_active(None)
-    target_token = resolved_session.session_token
-
-    actual_owner = session_store.get_owner(target_token)
-    if req.actor_role == "BUYER_WORKBENCH":
-        if actual_owner and actual_owner.startswith("user_") and owner_id != actual_owner:
+    supplier_session = session_store.get_session_by_supplier_token(token)
+    if supplier_session is not None or token.startswith("sup_"):
+        active_sup = _check_supplier_magic_link_active(supplier_session)
+        if req.actor_role != "SUPPLIER_PORTAL":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Unauthorized: Buyer credentials required to approve exceptions on this shipment.",
+                detail="Supplier link tokens can only submit SUPPLIER_PORTAL actions.",
             )
-        if x_workspace_id and actual_owner and actual_owner != owner_id:
+        target_token = active_sup.session_token
+    else:
+        owner_id = await get_current_owner_id(
+            authorization=authorization,
+            x_workspace_id=x_workspace_id,
+        )
+        workbench_session = session_store.get_session(token)
+        if not workbench_session:
+            _check_supplier_magic_link_active(None)
+        target_token = workbench_session.session_token
+        actual_owner = session_store.get_owner(target_token)
+        if not actual_owner or actual_owner != owner_id:
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Unauthorized: Workspace mismatch.",
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Shipment session not found.",
             )
 
     try:

@@ -78,11 +78,10 @@ def test_p0_1_rejects_oversize_wrong_type_and_excess_pages(client: TestClient):
     assert "10-page" in res_pages.json()["detail"].lower()
 
     # 4. Also enforced on supplier re-audit route
-    audit = run_deterministic_audit(run_deterministic_audit_packet := None) if False else None
+    from app.services.extractor import build_mock_packet, extracted_to_shipment_packet
+
     stored = session_store.create_or_replace_session(
-        run_deterministic_audit(
-            session_store._build_canonical_sample_in_memory().packet
-        ),
+        run_deterministic_audit(extracted_to_shipment_packet(build_mock_packet())),
         owner_id=ws,
     )
     sup_tok = stored.supplier_token
@@ -162,9 +161,10 @@ def test_p0_1_kill_switch_blocks_live_uploads_but_keeps_samples_working(
     assert res_blocked.status_code == 503
     assert "disabled" in res_blocked.json()["detail"].lower()
 
-    # Sample endpoint & mock=true remain operational and never call AI
-    res_sample = client.get("/api/links/shreeji-po-9921")
+    # Sample workspace seeding & mock=true remain operational and never call AI
+    res_sample = client.get("/api/shipments", headers={"X-Workspace-Id": "sandbox_killswitch"})
     assert res_sample.status_code == 200
+    assert len(res_sample.json()) >= 1
 
     res_mock = client.post(
         "/api/audit",

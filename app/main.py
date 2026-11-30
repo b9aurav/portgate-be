@@ -153,12 +153,14 @@ class RequestGuardMiddleware:
 # ---------------------------------------------------------------------------
 # App Initialization
 # ---------------------------------------------------------------------------
+_docs_enabled = config.is_api_docs_enabled()
 app = FastAPI(
     title="PortGate",
     summary="Pre-Shipment 3-Way Document Check Engine — Overseas Suppliers",
     version="2.0.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url="/docs" if _docs_enabled else None,
+    redoc_url="/redoc" if _docs_enabled else None,
+    openapi_url="/openapi.json" if _docs_enabled else None,
 )
 
 # Middleware ordering: inner guard middleware first, strict CORS outermost

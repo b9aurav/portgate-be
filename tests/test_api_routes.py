@@ -52,7 +52,7 @@ def test_get_shipments_with_and_without_workspace_header(client: TestClient):
     """
     GET /api/shipments:
     - With X-Workspace-Id: sandbox_test_1 lazy-seeds and returns list for sandbox_test_1.
-    - Without header falls back cleanly to sandbox_default.
+    - Without header returns 401; with X-Workspace-Id: sandbox_default returns 400 (D1).
     """
     # 1. Request with custom workspace header
     res_custom = client.get("/api/shipments", headers={"X-Workspace-Id": "sandbox_test_1"})
@@ -63,17 +63,20 @@ def test_get_shipments_with_and_without_workspace_header(client: TestClient):
     token_custom = items_custom[0]["session_token"]
     assert token_custom.startswith("shp_")
 
-    # 2. Request without header (falls back to sandbox_default)
-    res_default = client.get("/api/shipments")
-    assert res_default.status_code == 200
-    items_default = res_default.json()
-    assert isinstance(items_default, list)
-    assert len(items_default) >= 1
-    token_default = items_default[0]["session_token"]
-    assert token_default.startswith("shp_")
+    # 2. Request without header must fail (401)
+    res_unauth = client.get("/api/shipments")
+    assert res_unauth.status_code == 401
 
-    # Distinct tokens between sandbox_test_1 and sandbox_default
-    assert token_custom != token_default
+    # 3. Request with 'sandbox_default' bypass must fail (400)
+    res_default = client.get("/api/shipments", headers={"X-Workspace-Id": "sandbox_default"})
+    assert res_default.status_code == 400
+
+    # 4. Second fresh workspace gets its own distinct seeded copy
+    res_ws2 = client.get("/api/shipments", headers={"X-Workspace-Id": "sandbox_test_2"})
+    assert res_ws2.status_code == 200
+    token_ws2 = res_ws2.json()[0]["session_token"]
+    assert token_ws2.startswith("shp_")
+    assert token_custom != token_ws2
 
 
 # ---------------------------------------------------------------------------
@@ -186,7 +189,8 @@ def test_patch_discrepancy_state_and_decision_trail(client: TestClient, dirty_pa
         "resolution_note": "Buyer accepts carton adjustment",
         "actor_role": "BUYER_WORKBENCH",
     }
-    res = client.patch(f"/api/links/{token}/discrepancies/{target_id}", json=patch_payload)
+    headers = {"X-Workspace-Id": "sandbox_patch_test"}
+    res = client.patch(f"/api/links/{token}/discrepancies/{target_id}", json=patch_payload, headers=headers)
     assert res.status_code == 200
     data = res.json()
 
@@ -215,13 +219,14 @@ def test_patch_discrepancy_state_and_decision_trail(client: TestClient, dirty_pa
         "resolution_note": "Supplier must invoice at PO rate $6.00",
         "actor_role": "BUYER_WORKBENCH",
     }
-    res2 = client.patch(f"/api/links/{token}/discrepancies/{target_id_2}", json=patch_req_revision)
+    res2 = client.patch(f"/api/links/{token}/discrepancies/{target_id_2}", json=patch_req_revision, headers=headers)
     assert res2.status_code == 200
 
     # 3. Patch non-existent discrepancy returns 404
     res_fake = client.patch(
         f"/api/links/{token}/discrepancies/DISC-DOESNT-EXIST",
         json=patch_payload,
+        headers=headers,
     )
     assert res_fake.status_code == 404
 
@@ -229,6 +234,7 @@ def test_patch_discrepancy_state_and_decision_trail(client: TestClient, dirty_pa
     res_fake_tok = client.patch(
         "/api/links/shp_fake_token/discrepancies/DISC-CARTONS",
         json=patch_payload,
+        headers=headers,
     )
     assert res_fake_tok.status_code == 404
 
@@ -592,11 +598,21 @@ def test_expired_bearer_token_falls_back_to_sandbox_workspace(client: TestClient
 
 
 def test_get_session_shreeji_po_9921_canonical_fallback(client: TestClient):
-    """The canonical pre-seeded token 'shreeji-po-9921' is always resolvable via GET /api/links/{token}."""
-    res = client.get("/api/links/shreeji-po-9921")
-    assert res.status_code == 200
-    data = res.json()
-    assert data["session_token"] == "shreeji-po-9921"
+    """Static 'shreeji-po-9921' bypass is removed; workspaces get isolated seeded tokens."""
+    assert client.get("/api/links/shreeji-po-9921").status_code == 404
+    assert client.get("/api/shipments/shreeji-po-9921").status_code == 401
+    assert client.get(
+        "/api/shipments/shreeji-po-9921",
+        headers={"X-Workspace-Id": "sandbox_shreeji_check"},
+    ).status_code == 404
+
+    list_res = client.get("/api/shipments", headers={"X-Workspace-Id": "sandbox_shreeji_check"})
+    assert list_res.status_code == 200
+    tok = list_res.json()[0]["session_token"]
+    shp_res = client.get(f"/api/shipments/{tok}", headers={"X-Workspace-Id": "sandbox_shreeji_check"})
+    assert shp_res.status_code == 200
+    data = shp_res.json()
+    assert data["session_token"] == tok
     assert data["shipment_ref"] == "SHP-2026-8841"
     assert data["summary"]["status"] == "ACTION_REQUIRED"
 
@@ -907,7 +923,7 @@ def test_supplier_portal_cannot_approve_accepted_exception(client: TestClient, d
     """Regression test for CHAOS-02: Supplier portal role cannot approve commercial exceptions."""
     audit = run_deterministic_audit(dirty_packet_v1)
     stored = session_store.create_or_replace_session(audit, owner_id="sandbox_supplier_guard")
-    token = stored.session_token
+    sup_token = stored.supplier_token
 
     patch_payload = {
         "resolution_state": "ACCEPTED_EXCEPTION",
@@ -915,7 +931,7 @@ def test_supplier_portal_cannot_approve_accepted_exception(client: TestClient, d
         "resolution_note": "Supplier attempting to self-waive discrepancy",
         "actor_role": "SUPPLIER_PORTAL",
     }
-    res = client.patch(f"/api/links/{token}/discrepancies/DISC-CARTONS", json=patch_payload)
+    res = client.patch(f"/api/links/{sup_token}/discrepancies/DISC-CARTONS", json=patch_payload)
     assert res.status_code == 403
     assert "Suppliers cannot approve commercial exceptions" in res.json().get("detail", "")
 

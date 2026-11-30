@@ -198,12 +198,9 @@ class SessionStore:
         else:
             logger.info("Supabase persistence not configured; using local JSON fallback.")
 
-        # If Supabase is disabled or unavailable, initialize local fallback store
+        # If Supabase is disabled or unavailable, load persisted local sessions (no global sandbox_default seeding)
         if not self._supabase:
-            loaded = self._load_from_disk()
-            if not loaded or "shreeji-po-9921" not in self._sessions:
-                self.ensure_workspace_seeded("sandbox_default")
-                self._save_to_disk()
+            self._load_from_disk()
 
     @property
     def raw_sessions(self) -> Dict[str, AuditResponse]:
@@ -266,19 +263,18 @@ class SessionStore:
     def purge_expired_sessions(self, retention_hours: Optional[int] = None) -> int:
         """
         Deletes uploaded files and extracted audit sessions older than retention_hours (default 24h).
-        Preserves canonical static sample ('shreeji-po-9921') and system rate-limit counters.
+        Preserves system rate-limit counters.
         """
         hours = retention_hours if retention_hours is not None else config.get_retention_hours()
         cutoff_dt = datetime.now(timezone.utc) - timedelta(hours=hours)
-        cutoff_iso = cutoff_dt.isoformat()
+        cutoff_dt_str = cutoff_dt.isoformat()
         removed = 0
 
         # 1. Purge in-memory cache
         expired_tokens = [
             tok
             for tok, s in list(self._sessions.items())
-            if tok != "shreeji-po-9921"
-            and self._owners.get(tok) != "__system_ratelimit__"
+            if self._owners.get(tok) != "__system_ratelimit__"
             and _is_session_expired(getattr(s, "updated_at", None), hours)
         ]
         for tok in expired_tokens:
@@ -296,9 +292,9 @@ class SessionStore:
         # 2. Purge Supabase rows older than retention_hours
         if self._supabase:
             try:
-                self._supabase.table("shipments").delete().lt("updated_at", cutoff_iso).neq(
+                self._supabase.table("shipments").delete().lt("updated_at", cutoff_dt_str).neq(
                     "owner_id", "__system_ratelimit__"
-                ).neq("session_token", "shreeji-po-9921").execute()
+                ).execute()
             except Exception as exc:
                 logger.warning("Supabase purge_expired_sessions failed: %s", exc)
 
@@ -310,13 +306,15 @@ class SessionStore:
     # -------------------------------------------------------------------------
     # 1. Lazy-Clone Demo Shipments per New Sandbox (owner_id)
     # -------------------------------------------------------------------------
-    def ensure_workspace_seeded(self, owner_id: str = "sandbox_default") -> None:
+    def ensure_workspace_seeded(self, owner_id: str) -> None:
         """
-        When list_shipments is requested for an owner_id with 0 rows,
+        When list_shipments is requested for an authenticated/valid owner_id with 0 rows,
         automatically clones the canonical demo shipment for that owner_id
-        with a deterministic cryptographic session_token and thread synchronization.
+        with workspace-unique cryptographic session_token and hashed supplier capability token.
         """
-        owner_id = owner_id.strip() if owner_id else "sandbox_default"
+        owner_id = (owner_id or "").strip()
+        if not owner_id or owner_id == "sandbox_default":
+            raise ValueError("Valid non-default workspace owner_id is required.")
 
         with self._seed_lock:
             # Check if already seeded in Supabase
@@ -338,13 +336,14 @@ class SessionStore:
             if any(oid == owner_id for oid in self._owners.values()):
                 return
 
-            # Generate fresh seed shipment with deterministic token derived from owner_id
+            # Generate fresh seed shipment with deterministic workspace-unique token & random supplier token hash
             try:
                 from app.services.extractor import build_mock_packet, extracted_to_shipment_packet
                 from app.services.linter import run_deterministic_audit
 
                 seed_hash = hashlib.sha256(f"{owner_id}:canonical_seed".encode()).hexdigest()[:16]
                 fresh_token = f"shp_{seed_hash}"
+                raw_supplier_token = f"sup_{secrets.token_urlsafe(32)}"
                 now_iso = datetime.now(timezone.utc).isoformat()
                 packet = extracted_to_shipment_packet(build_mock_packet())
                 seed_audit = run_deterministic_audit(
@@ -353,6 +352,8 @@ class SessionStore:
                     revision_number=1,
                 )
                 seed_audit.updated_at = now_iso
+                seed_audit.supplier_token_hash = _hash_token(raw_supplier_token)
+                seed_audit.supplier_token = None
 
                 po_num = packet.buyer_po.po_number if packet.buyer_po else "PO-PCR-45012"
                 inv_num = (
@@ -395,7 +396,7 @@ class SessionStore:
     def create_or_replace_session(
         self,
         audit: AuditResponse,
-        owner_id: str = "sandbox_default",
+        owner_id: str,
         files: Optional[Dict[str, Any]] = None,
     ) -> AuditResponse:
         """
@@ -403,7 +404,9 @@ class SessionStore:
         If an existing row matches (owner_id, po_invoice_key), reuses its session_token
         and resets to revision 1 (overwriting cleanly instead of creating queue duplicates).
         """
-        owner_id = owner_id.strip() if owner_id else "sandbox_default"
+        owner_id = (owner_id or "").strip()
+        if not owner_id or owner_id == "sandbox_default":
+            raise ValueError("Valid non-default workspace owner_id is required.")
 
         po_num = "PO"
         inv_num = "INV"
@@ -516,12 +519,14 @@ class SessionStore:
     # -------------------------------------------------------------------------
     # 3. List Shipments Scoped to owner_id
     # -------------------------------------------------------------------------
-    def list_shipments(self, owner_id: str = "sandbox_default") -> List[ShipmentListItem]:
+    def list_shipments(self, owner_id: str) -> List[ShipmentListItem]:
         """
         Generates multi-shipment summary objects for the Queue Dashboard table,
         strictly scoped to owner_id. Sorts unresolved shipments first, then newest updated_at.
         """
-        owner_id = owner_id.strip() if owner_id else "sandbox_default"
+        owner_id = (owner_id or "").strip()
+        if not owner_id or owner_id == "sandbox_default":
+            raise ValueError("Valid non-default workspace owner_id is required.")
         self.purge_expired_sessions()
         self.ensure_workspace_seeded(owner_id)
 
@@ -620,27 +625,31 @@ class SessionStore:
         corridor = (
             packet.corridor
             if packet and packet.corridor
-            else f"{meta.get('port_of_loading', 'INMUN1')} -> {meta.get('port_of_discharge', 'USLAX')}"
+            else (
+                f"{meta.get('port_of_loading')} -> {meta.get('port_of_discharge')}"
+                if meta.get("port_of_loading") and meta.get("port_of_discharge")
+                else "Not stated"
+            )
         )
         po_number = (
             packet.buyer_po.po_number
             if packet and packet.buyer_po
-            else meta.get("po_number", "PO-UNKNOWN")
+            else meta.get("po_number", "Not stated")
         )
         invoice_number = (
             packet.commercial_invoice.invoice_number
             if packet and packet.commercial_invoice
-            else meta.get("invoice_no", "INV-UNKNOWN")
+            else meta.get("invoice_no", "Not stated")
         )
         exporter_name = (
             packet.commercial_invoice.exporter_name
             if packet and packet.commercial_invoice
-            else meta.get("exporter_name", "Exporter")
+            else meta.get("exporter_name", "Not stated")
         )
         buyer_name = (
             packet.buyer_po.buyer_name
             if packet and packet.buyer_po
-            else meta.get("importer_name", "Pacific Coast Retail Group LLC")
+            else meta.get("importer_name", "Not stated")
         )
         total_usd = float(
             packet.commercial_invoice.total_invoice_value_usd
@@ -673,7 +682,7 @@ class SessionStore:
     def get_session(self, token: str) -> Optional[AuditResponse]:
         """
         Fetches the current AuditResponse by buyer session_token.
-        Enforces 24-hour retention expiry for non-canonical sessions.
+        Enforces retention expiry for all sessions.
         """
         retention_hours = config.get_retention_hours()
 
@@ -692,7 +701,7 @@ class SessionStore:
                     if row.get("owner_id") == "__system_ratelimit__":
                         return None
                     session = AuditResponse.model_validate(row["audit_payload"])
-                    if token != "shreeji-po-9921" and _is_session_expired(getattr(session, "updated_at", None), retention_hours):
+                    if _is_session_expired(getattr(session, "updated_at", None), retention_hours):
                         self.delete_session(token)
                         return None
                     self._sessions[token] = session
@@ -707,7 +716,7 @@ class SessionStore:
             if self._owners.get(token) == "__system_ratelimit__":
                 return None
             session = self._sessions[token]
-            if token != "shreeji-po-9921" and _is_session_expired(getattr(session, "updated_at", None), retention_hours):
+            if _is_session_expired(getattr(session, "updated_at", None), retention_hours):
                 self.delete_session(token)
                 return None
             if getattr(session, "decision_trail", None):
@@ -718,35 +727,14 @@ class SessionStore:
         self._load_from_disk()
         if token in self._sessions:
             session = self._sessions[token]
-            if token != "shreeji-po-9921" and _is_session_expired(getattr(session, "updated_at", None), retention_hours):
+            if _is_session_expired(getattr(session, "updated_at", None), retention_hours):
                 self.delete_session(token)
                 return None
             if getattr(session, "decision_trail", None):
                 session.decision_trail = _deduplicate_decision_trail(session.decision_trail)
             return _sanitize_public_session(session)
 
-        # 4. Canonical alias fallback: if token is shreeji-po-9921, build in-memory without write side effects
-        if token == "shreeji-po-9921":
-            return self._build_canonical_sample_in_memory()
-
         return None
-
-    def _build_canonical_sample_in_memory(self) -> Optional[AuditResponse]:
-        """Builds the canonical synthetic sample packet purely in memory (no DB write side effects)."""
-        try:
-            from app.services.extractor import build_mock_packet, extracted_to_shipment_packet
-            from app.services.linter import run_deterministic_audit
-            packet = extracted_to_shipment_packet(build_mock_packet())
-            seed_audit = run_deterministic_audit(packet=packet, session_token="shreeji-po-9921", revision_number=1)
-            seed_audit.updated_at = datetime.now(timezone.utc).isoformat()
-            self._sessions["shreeji-po-9921"] = seed_audit
-            self._owners["shreeji-po-9921"] = "sandbox_default"
-            if getattr(seed_audit, "decision_trail", None):
-                seed_audit.decision_trail = _deduplicate_decision_trail(seed_audit.decision_trail)
-            return _sanitize_public_session(seed_audit)
-        except Exception as exc:
-            logger.warning("Failed to generate canonical shreeji-po-9921: %s", exc)
-            return None
 
     def get_session_by_supplier_token(self, raw_token: str) -> Optional[AuditResponse]:
         """
@@ -757,11 +745,6 @@ class SessionStore:
         raw_token = (raw_token or "").strip()
         if not raw_token:
             return None
-
-        if raw_token == "shreeji-po-9921":
-            if "shreeji-po-9921" in self._sessions:
-                return _sanitize_public_session(self._sessions["shreeji-po-9921"])
-            return self._build_canonical_sample_in_memory()
 
         token_hash = _hash_token(raw_token)
         retention_hours = config.get_retention_hours()
@@ -825,9 +808,6 @@ class SessionStore:
                     return session
             except Exception as exc:
                 logger.warning("Supabase internal lookup failed for %s: %s", token, exc)
-        if token == "shreeji-po-9921":
-            self._build_canonical_sample_in_memory()
-            return self._sessions.get("shreeji-po-9921")
         return None
 
     def get_session_files(self, token: str) -> Dict[str, Any]:
@@ -1512,7 +1492,9 @@ class SessionStore:
         Deletes all rows belonging to owner_id and immediately re-seeds
         a fresh demo shipment for this sandbox.
         """
-        owner_id = owner_id.strip() if owner_id else "sandbox_default"
+        owner_id = (owner_id or "").strip()
+        if not owner_id or owner_id == "sandbox_default":
+            raise ValueError("Valid non-default workspace owner_id is required.")
 
         if self._supabase:
             try:
