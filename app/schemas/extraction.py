@@ -11,6 +11,8 @@ class EvidenceSnippet(BaseModel):
     snippet: str = Field(max_length=200, description="Short verbatim quote from the document (<=200 chars)")
     page: int = Field(default=1, ge=1, description="1-based page number where the value appears")
     doc: Literal["po", "inv", "pl"] = Field(default="inv", description="Source document code: po, inv, or pl")
+    line: Optional[int] = Field(default=None, description="1-based line number if tied to a line row")
+    line_label: Optional[str] = Field(default=None, description="Human label of the row, e.g. 'Line #2' or 'Total row'")
 
 
 class ExtractedPOAmendment(BaseModel):
@@ -57,6 +59,8 @@ class ExtractedPOLine(BaseModel):
     )
     price: float = Field(default=0.0, description="Base/original PO unit price in USD")
     line_value: Optional[float] = Field(default=None, description="Base PO extended line value in USD")
+    source_text: Optional[str] = Field(default=None, description="Verbatim table row text from PO PDF for this line")
+    source_page: Optional[int] = Field(default=1, description="1-based PDF page where this line appears")
 
 
 class ExtractedInvLine(BaseModel):
@@ -94,6 +98,9 @@ class ExtractedInvLine(BaseModel):
         description="Gross weight in KG for this line (or from Weight Statement)",
     )
     ctns: int = Field(default=0, description="Number of cartons for this line item")
+    source_text: Optional[str] = Field(default=None, description="Verbatim table row text from Invoice PDF for this line")
+    weight_source_text: Optional[str] = Field(default=None, description="Verbatim weight statement row text from Invoice PDF for this line")
+    source_page: Optional[int] = Field(default=1, description="1-based PDF page where this line appears")
 
 
 class ExtractedPLLine(BaseModel):
@@ -108,6 +115,8 @@ class ExtractedPLLine(BaseModel):
     pcs_per_carton: Optional[int] = Field(default=None, description="Uniform pieces per carton if stated")
     net_wt_kg: float = Field(default=0.0, description="Net weight in KG")
     gross_wt_kg: float = Field(default=0.0, description="Gross weight in KG")
+    source_text: Optional[str] = Field(default=None, description="Verbatim table row text from Packing List PDF for this line")
+    source_page: Optional[int] = Field(default=1, description="1-based PDF page where this line appears")
 
 
 class ExtractedMetadata(BaseModel):

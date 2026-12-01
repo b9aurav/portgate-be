@@ -86,8 +86,9 @@ You must NEVER perform arithmetic, recalculate line totals, fix typos, fill miss
     - Do NOT invent `export_tax_route="LUT_BOND"` unless the invoice explicitly mentions LUT, Bond, or IGST 0%; otherwise set `"UNKNOWN"`.
     - Capture `po_amendment_ref` on the invoice verbatim (e.g. `"CCA-01"`, or `"Not stated"` if printed as Not stated).
 • Always capture `line_no`, `part_number`, and `drawing_number` from the part/drawing column of each line on PO, Invoice, and Packing List EVEN WHEN the `desc` column is generic (e.g. `"Auto Parts"`).
+• For EVERY extracted PO line, Invoice line, and Packing List line, also copy the EXACT verbatim source table row (<= 200 chars) and 1-based page number into `source_text` and `source_page` (and `weight_source_text` on Invoice lines when weights appear in a separate Weight & Carton Statement row). Copy quotes character-for-character from the document; NEVER paraphrase or compose summary sentences.
 • Extract Buyer PO header details (`po_status`, `po_tolerance_pct`, `po_tolerance_statement` e.g. `"Split-shipment tolerance configured by buyer: +/- 5% of open balance."`, `po_shipment_ref`), each PO line's `qty`, `prior`, `open`, `line_value`, plus PO amendments (`po_amendments`: `amendment_ref`, `approval_date`, `line_no`, `approved_quantity`, `approved_unit_price`, `approved_line_value`, `notes` — always populate numeric `approved_unit_price` and `approved_line_value` when printed), any no-over-shipment statement (`no_overshipment_allowed`, `no_overshipment_statement`), PO packing terms (`po_pcs_per_carton`, `po_cartons_per_pallet`, `po_ispm15_required`), `required_documents` (only concrete named documents like commercial invoice, packing list, certificate of origin, bill of lading — omit generic catch-all clauses like "any export / import data required by applicable authorities"), `freight_insurance_statement`, `legacy_description_note`, `inv_shipment_ref`, `pl_shipment_ref`, Packing List carton allocations (`pl_carton_allocations`), `pl_pallet_count`, and `pl_ispm15_stated`. Keep `pl_lines[].qty = 0` when the Packing List prints cartons/weights without piece counts — do NOT copy invoice quantities onto packing list lines.
-• Include short verbatim `evidence_snippets` (each <= 200 chars, with `field`, `snippet`, 1-based `page`, and `doc` in `po`/`inv`/`pl`) backing key header and line fields (amendments, no-overshipment clause, unit rates, weights, cartons, HSN/HTS, Incoterms, GST/LUT declarations, packing terms, required documents).
+• Include short verbatim `evidence_snippets` (each <= 200 chars, with `field`, verbatim `snippet`, 1-based `page`, `doc` in `po`/`inv`/`pl`, optional 1-based `line`, and optional `line_label` like `"Total row"` / `"Table header"`) backing header and line fields (carton totals row, weight totals row, packing-list table header row, tolerance note, amendments, no-overshipment clause, unit rates, weights, cartons, HSN/HTS, Incoterms, GST/LUT declarations, packing terms, required documents). Every `snippet` MUST appear verbatim in the source document; never write synthetic comparison sentences.
 
 ════════════════════════════════════════════════════════════
 2. COMMERCIAL INVOICE RULES
@@ -361,7 +362,9 @@ def extracted_to_shipment_packet(
                 else round(open_bal * approved_price, 2)
             )
 
-        part_no = getattr(po, "part_number", None)
+        part_no = getattr(po, "part_number", None) or (
+            (getattr(po, "sku", None) or "").strip() or None
+        )
         po_line_items.append(
             POLineItem(
                 line_no=line_no,
@@ -613,113 +616,76 @@ def extracted_to_shipment_packet(
             snippet=(ev.snippet or "")[:200],
             page=max(1, int(ev.page or 1)),
             doc=ev.doc,
+            line=getattr(ev, "line", None),
+            line_label=getattr(ev, "line_label", None),
+            verified=True,
         )
         for ev in (getattr(meta, "evidence_snippets", None) or [])
+        if (ev.snippet or "").strip()
     ]
 
-    # Deterministic fallback excerpts when LLM omits evidence_snippets for extracted fields
-    if domain_amendments:
-        am = domain_amendments[-1]
-        _append_fallback_evidence(
-            evidence,
-            "metadata.po_amendments",
-            f"PO Amendment {am.amendment_ref}: qty {am.approved_quantity or '?'}, rate ${am.approved_unit_price_usd or 0:.2f}",
-            doc="po",
-        )
-    if getattr(meta, "no_overshipment_statement", None):
-        _append_fallback_evidence(
-            evidence,
-            "metadata.no_overshipment_allowed",
-            str(meta.no_overshipment_statement),
-            doc="po",
-        )
-    if getattr(meta, "po_amendment_ref", None) is not None:
-        _append_fallback_evidence(
-            evidence,
-            "metadata.po_amendment_ref",
-            f"Invoice PO amendment: {meta.po_amendment_ref or 'Not stated'}",
-            doc="inv",
-        )
-    if total_inv_cartons > 0 or total_pl_cartons > 0:
-        _append_fallback_evidence(
-            evidence,
-            "metadata.total_cartons_declared",
-            f"Invoice declares {total_inv_cartons} CTNS vs Packing List {total_pl_cartons} CTNS",
-            doc="pl",
-        )
-    if pl_net_total > 0 or pl_gross_total > 0 or inv_net_total > 0 or inv_gross_total > 0:
-        _append_fallback_evidence(
-            evidence,
-            "metadata.weights",
-            f"Net {inv_net_total or pl_net_total:.2f} KG / Gross {inv_gross_total or pl_gross_total:.2f} KG",
-            doc="inv",
-        )
-    for idx_i, l in enumerate(inv_line_items):
-        _append_fallback_evidence(
-            evidence,
-            f"inv_lines[{idx_i}].rate",
-            f"Line #{l.line_no} {l.part_number or l.description}: {l.quantity:g} PCS @ ${l.unit_price_usd:.2f} = ${l.total_usd:,.2f}",
-            doc="inv",
-        )
-        if l.description:
-            _append_fallback_evidence(
-                evidence,
-                f"inv_lines[{idx_i}].desc",
-                f"Invoice commodity description: {l.description}",
-                doc="inv",
+    def _add_source_row_snippet(
+        field: str,
+        raw_text: Optional[str],
+        doc: str,
+        page: Optional[int],
+        line: Optional[int],
+        line_label: Optional[str],
+    ) -> None:
+        txt = (raw_text or "").strip()
+        if not txt or any(e.field.lower() == field.lower() for e in evidence):
+            return
+        doc_val: Any = doc if doc in ("po", "inv", "pl") else "inv"
+        evidence.append(
+            DomainEvidenceSnippet(
+                field=field,
+                snippet=txt[:200],
+                page=max(1, int(page or 1)),
+                doc=doc_val,
+                line=line,
+                line_label=line_label,
+                verified=True,
             )
-        if l.hsn_code:
-            _append_fallback_evidence(
-                evidence,
-                f"inv_lines[{idx_i}].hsn",
-                f"Invoice HSN {l.hsn_code} vs PO HTS {po_line_items[0].hts_code if po_line_items else ''}".strip(),
-                doc="inv",
-            )
-    if meta.incoterm or meta.po_incoterm:
-        _append_fallback_evidence(
-            evidence,
-            "metadata.incoterm",
-            f"Invoice Incoterm: {meta.incoterm or 'Not stated'} | PO Incoterm: {meta.po_incoterm or 'Not stated'}",
-            doc="inv",
         )
-    if getattr(meta, "freight_insurance_statement", None):
-        _append_fallback_evidence(
-            evidence,
-            "metadata.freight_insurance_statement",
-            f"Freight / insurance: {meta.freight_insurance_statement}",
-            doc="inv",
+
+    # Collect verbatim row quotes attached directly to extracted lines (never synthesize PortGate summaries)
+    for idx_p, pline in enumerate(extracted.po_lines or []):
+        lno = int(pline.line_no if getattr(pline, "line_no", None) is not None else (idx_p + 1))
+        _add_source_row_snippet(
+            f"po_lines[{idx_p}].row",
+            getattr(pline, "source_text", None),
+            "po",
+            getattr(pline, "source_page", 1),
+            lno,
+            f"Line #{lno}",
         )
-    if domain_allocs or getattr(meta, "pl_pallet_count", None):
-        alloc_txt = "; ".join(
-            f"{a.carton_range or '?'}: {a.pcs_per_carton or '?'} PCS/ctn" for a in domain_allocs
+    for idx_i, iline in enumerate(extracted.inv_lines or []):
+        lno = int(iline.line_no if getattr(iline, "line_no", None) is not None else (idx_i + 1))
+        _add_source_row_snippet(
+            f"inv_lines[{idx_i}].row",
+            getattr(iline, "source_text", None),
+            "inv",
+            getattr(iline, "source_page", 1),
+            lno,
+            f"Line #{lno}",
         )
-        pal_txt = f"; {meta.pl_pallet_count} pallets" if getattr(meta, "pl_pallet_count", None) else ""
-        _append_fallback_evidence(
-            evidence,
-            "metadata.pl_carton_allocations",
-            f"{alloc_txt}{pal_txt}".strip("; "),
-            doc="pl",
+        _add_source_row_snippet(
+            f"inv_lines[{idx_i}].weights_row",
+            getattr(iline, "weight_source_text", None),
+            "inv",
+            getattr(iline, "source_page", 1),
+            lno,
+            f"Line #{lno}",
         )
-    if buyer_po.required_documents:
-        _append_fallback_evidence(
-            evidence,
-            "metadata.required_documents",
-            f"PO required documents: {', '.join(buyer_po.required_documents)}",
-            doc="po",
-        )
-    if tax_route == "UNKNOWN" and not (meta.exporter_lut_arn or "").strip():
-        _append_fallback_evidence(
-            evidence,
-            "metadata.export_tax_route",
-            "No LUT ARN or IGST payment declaration extracted on invoice header",
-            doc="inv",
-        )
-    if getattr(meta, "legacy_description_note", None):
-        _append_fallback_evidence(
-            evidence,
-            "metadata.legacy_description_note",
-            str(meta.legacy_description_note),
-            doc="inv",
+    for idx_pl, pll in enumerate(extracted.pl_lines or []):
+        lno = int(pll.line_no if getattr(pll, "line_no", None) is not None else (idx_pl + 1))
+        _add_source_row_snippet(
+            f"pl_lines[{idx_pl}].row",
+            getattr(pll, "source_text", None),
+            "pl",
+            getattr(pll, "source_page", 1),
+            lno,
+            f"Line #{lno}",
         )
 
     doc_ship_ref = (
@@ -769,9 +735,8 @@ def build_mock_packet() -> ExtractedShipmentPacket:
 
 def build_mock_revised_packet(packet: ShipmentPacket) -> ShipmentPacket:
     """
-    Demo simulation (B1/B2): applies the golden Rev v2 extraction JSON (no fabricated
-    ARNs, fallback carton counts, or 90%-of-gross math) so the rule engine runs fresh.
-    Only callable when packet.is_demo_fixture is True.
+    Demo simulation (B1/B2 / C4): applies the golden Rev v2 extraction JSON
+    so the real rule engine runs fresh. Only callable when packet.is_demo_fixture is True.
     """
     if not getattr(packet, "is_demo_fixture", False):
         raise PermissionError(
@@ -779,10 +744,112 @@ def build_mock_revised_packet(packet: ShipmentPacket) -> ShipmentPacket:
         )
     revised_extracted = _load_shreeji_fixture("golden_revised_extraction.json")
     tol = packet.buyer_po.quantity_tolerance_pct if packet.buyer_po else 5.0
-    return extracted_to_shipment_packet(
+    revised_pkt = extracted_to_shipment_packet(
         revised_extracted,
         tolerance_pct=tol,
         portgate_id=getattr(packet, "portgate_id", None) or getattr(packet, "shipment_id", None),
         is_demo_fixture=True,
     )
+    if getattr(packet, "confirmed_line_matches", None):
+        revised_pkt.confirmed_line_matches = list(packet.confirmed_line_matches)
+    return revised_pkt
+
+
+def verify_packet_evidence_against_pdfs(
+    packet: ShipmentPacket,
+    po_bytes: Optional[bytes] = None,
+    inv_bytes: Optional[bytes] = None,
+    pl_bytes: Optional[bytes] = None,
+) -> ShipmentPacket:
+    """
+    Part A2 deterministic verifier: extracts text layers with pypdfium2 for every
+    supplied PDF and keeps ONLY EvidenceSnippets whose text appears verbatim
+    (whitespace-normalized). Scanned PDFs (zero text layer) drop all snippets
+    for that document and record the doc key in `packet.scanned_documents`.
+    """
+    from app.services.pdf_text import (
+        extract_pdf_pages_text,
+        verify_evidence_against_text_layers,
+    )
+
+    doc_pages: dict[str, list[str]] = {}
+    scanned_set: set[str] = set(getattr(packet, "scanned_documents", None) or [])
+
+    for doc_key, raw in (("po", po_bytes), ("inv", inv_bytes), ("pl", pl_bytes)):
+        if raw:
+            pages, is_scanned = extract_pdf_pages_text(raw)
+            doc_pages[doc_key] = pages
+            if is_scanned:
+                scanned_set.add(doc_key)
+            else:
+                scanned_set.discard(doc_key)
+
+    if not doc_pages and not scanned_set:
+        return packet
+
+    verified_snippets, scanned_list = verify_evidence_against_text_layers(
+        list(packet.evidence_snippets or []),
+        doc_pages=doc_pages,
+        scanned_docs=scanned_set,
+    )
+    packet.evidence_snippets = verified_snippets  # type: ignore[assignment]
+    packet.scanned_documents = scanned_list
+    return packet
+
+
+def extract_mock_packet_from_pdfs(
+    po_bytes: Optional[bytes] = None,
+    inv_bytes: Optional[bytes] = None,
+    pl_bytes: Optional[bytes] = None,
+    locked_po: Optional[BuyerPO] = None,
+) -> ExtractedShipmentPacket:
+    """
+    Deterministic test-only extractor invoked when MOCK_EXTRACTION=true (never in production).
+    Inspects uploaded PDF text layers via pypdfium2 (no Gemini call) and returns matching
+    golden extraction data for Shreeji v1 / Shreeji v2 / Packet 1 v1 / Packet 1 v2,
+    or empty extracted data if no text layer (scanned) or unrecognized document.
+    """
+    from app.services.pdf_text import extract_pdf_pages_text, normalize_ws
+
+    po_pages, _ = extract_pdf_pages_text(po_bytes)
+    inv_pages, _ = extract_pdf_pages_text(inv_bytes)
+    pl_pages, _ = extract_pdf_pages_text(pl_bytes)
+
+    po_txt = normalize_ws("\n".join(po_pages))
+    inv_txt = normalize_ws("\n".join(inv_pages))
+    pl_txt = normalize_ws("\n".join(pl_pages))
+    combined = f"{po_txt} {inv_txt} {pl_txt}".strip()
+    locked_po_no = (getattr(locked_po, "po_number", "") or "") if locked_po else ""
+
+    if not combined:
+        return ExtractedShipmentPacket(metadata=ExtractedMetadata())
+
+    # 1. Packet 1 (Rajkot) detection
+    if "PO-DPI-2026-7740" in combined or "RPAF/EXP/26-27/118" in combined or locked_po_no == "PO-DPI-2026-7740":
+        p1_dir = Path(__file__).resolve().parent.parent.parent / "tests" / "fixtures" / "packet1_V1"
+        p1_v2 = p1_dir / "golden_revised_extraction.json"
+        is_p1_v2 = bool(
+            ("127,500.00" in inv_txt or "127500.00" in inv_txt)
+            and ("200 CARTONS" in pl_txt or "200 cartons" in pl_txt.lower())
+            and p1_v2.exists()
+        )
+        raw_p1 = json.loads((p1_v2 if is_p1_v2 else (p1_dir / "golden_extraction.json")).read_text(encoding="utf-8"))
+        return ExtractedShipmentPacket.model_validate(raw_p1)
+
+    # 2. Shreeji Textiles detection (v1 vs v2)
+    if (
+        "PO-PCR-45012" in combined
+        or "SHR/EXP/26-27/0412" in combined
+        or "SHR/PL/0412" in combined
+        or locked_po_no == "PO-PCR-45012"
+    ):
+        is_shreeji_v2 = bool(
+            (inv_txt and "12300.00" in inv_txt and "PCR-W-POLO-WHT-M" in inv_txt)
+            or (pl_txt and "108" in pl_txt and "580.00" in pl_txt and "2050" in pl_txt and "2000" in pl_txt)
+        )
+        return _load_shreeji_fixture(
+            "golden_revised_extraction.json" if is_shreeji_v2 else "golden_extraction.json"
+        )
+
+    return ExtractedShipmentPacket(metadata=ExtractedMetadata())
 

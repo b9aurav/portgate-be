@@ -34,6 +34,21 @@ class EvidenceSnippet(BaseModel):
     snippet: str = Field(max_length=200)
     page: int = 1
     doc: Literal["po", "inv", "pl"] = "inv"
+    line: Optional[int] = None
+    line_label: Optional[str] = None
+    verified: bool = True
+
+
+class ConfirmedLineMatch(BaseModel):
+    """Buyer confirmation binding an invoice line to a PO line when part numbers are omitted."""
+
+    invoice_line_no: int
+    po_line_no: int
+    po_sku: Optional[str] = None
+    confirmed_by: str = "Buyer"
+    confirmed_at: str = ""
+    reason_chip: str = "Same item, supplier omits part number"
+    note: Optional[str] = None
 
 
 class POAmendment(BaseModel):
@@ -193,4 +208,6 @@ class ShipmentPacket(BaseModel):
     commercial_invoice: CommercialInvoice
     packing_list: PackingList
     evidence_snippets: List[EvidenceSnippet] = Field(default_factory=list)
+    confirmed_line_matches: List[ConfirmedLineMatch] = Field(default_factory=list)
+    scanned_documents: List[str] = Field(default_factory=list)
 

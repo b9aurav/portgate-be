@@ -167,10 +167,14 @@ def calculate_extraction_confidence(packet: ShipmentPacket) -> tuple[float, list
                 low_confidence_fields.append("commercial_invoice.exporter_name (mismatched supplier)")
                 deductions += 15.0
 
-    # 4. Line Item Field Validity & Semantic Match Confidence (A3/A4)
+    # 4. Line Item Field Validity & Semantic Match Confidence (A3/A4 + B1/B2/B4)
     po_uses_part_numbers = bool(
-        po and any(getattr(p, "part_number", None) for p in po.line_items)
+        po and any((getattr(p, "part_number", None) or "").strip() for p in po.line_items)
     )
+    confirmed_lines = {
+        int(c.invoice_line_no)
+        for c in (getattr(packet, "confirmed_line_matches", None) or [])
+    }
     if not inv.line_items:
         low_confidence_fields.append("commercial_invoice.line_items")
         deductions += 10.0
@@ -180,20 +184,25 @@ def calculate_extraction_confidence(packet: ShipmentPacket) -> tuple[float, list
             if getattr(line, "line_no", 0) <= 0:
                 low_confidence_fields.append(f"{field_prefix}.line_no")
                 deductions += 1.0
-            if po_uses_part_numbers and not (getattr(line, "part_number", None) or "").strip():
-                low_confidence_fields.append(f"{field_prefix}.part_number")
-                deductions += 2.0
 
             match_method = getattr(line, "match_method", None)
-            if match_method == "UNMATCHED" or line.po_line_ref is None and po is not None and match_method is not None:
-                low_confidence_fields.append(f"{field_prefix}.po_line_match")
-                deductions += 5.0
-            elif getattr(line, "match_confidence", "HIGH") == "MEDIUM":
-                low_confidence_fields.append(f"{field_prefix}.match_confidence")
-                deductions += 1.0
-            elif getattr(line, "match_confidence", "HIGH") == "REVIEW_REQUIRED":
-                low_confidence_fields.append(f"{field_prefix}.match_confidence")
-                deductions += 2.5
+            match_conf = getattr(line, "match_confidence", "HIGH")
+            is_confirmed = (
+                int(getattr(line, "line_no", 0) or 0) in confirmed_lines
+                or match_method == "BUYER_CONFIRMED"
+            )
+            missing_part = po_uses_part_numbers and not (getattr(line, "part_number", None) or "").strip()
+
+            if not is_confirmed:
+                if match_method == "UNMATCHED" or (line.po_line_ref is None and po is not None and match_method is not None):
+                    low_confidence_fields.append(f"{field_prefix}.po_line_match")
+                    deductions += 5.0
+                elif match_conf == "MEDIUM":
+                    low_confidence_fields.append(f"{field_prefix}.match_confidence")
+                    deductions += 1.0
+                elif match_conf == "REVIEW_REQUIRED" or missing_part:
+                    low_confidence_fields.append(f"{field_prefix}.match_confidence")
+                    deductions += 2.5
 
             # HSN code formatting check
             clean_hsn = (line.hsn_code or "").replace(".", "").replace(" ", "").strip()
@@ -230,12 +239,19 @@ def _match_evidence_for_field(
     evidence_pool: List[EvidenceSnippet],
     doc_key: str,
     field_token: str,
+    line_no: Optional[int] = None,
 ) -> Optional[EvidenceSnippet]:
     token_l = field_token.lower()
     for ev in evidence_pool:
+        if not getattr(ev, "verified", True):
+            continue
         if ev.doc and ev.doc.lower() != doc_key.lower():
             continue
-        if token_l and token_l in ev.field.lower():
+        if line_no is not None:
+            ev_line = getattr(ev, "line", None)
+            if ev_line is not None and int(ev_line) != line_no:
+                continue
+        if token_l and (token_l in ev.field.lower() or (line_no is not None and "row" in ev.field.lower() and "weights" not in ev.field.lower())):
             return ev
     return None
 
@@ -268,6 +284,11 @@ def collect_review_fields(
             label = attr.replace("_", " ").title()
             hl = f"inv-desc{line_no}"
             reason = "Missing, ambiguous, or low-confidence extraction"
+            matched_po_line_no: Optional[int] = None
+            matched_po_sku: Optional[str] = None
+            match_options: List[Dict[str, Any]] = []
+            can_confirm_match = False
+
             if attr == "hsn_code":
                 label = "HSN Code"
                 val = item.hsn_code if item else ""
@@ -288,18 +309,59 @@ def collect_review_fields(
                 val = f"${item.total_usd:,.2f}" if item else ""
                 hl = f"inv-amt{line_no}"
                 reason = "Missing or non-positive line value"
-            elif attr == "part_number":
-                label = "Part Number"
-                val = (item.part_number or "") if item else ""
-                reason = "PO specifies part numbers, absent on invoice line"
-            elif attr in ("po_line_match", "match_confidence"):
-                label = "PO Line Match"
+            elif attr in ("po_line_match", "match_confidence", "part_number"):
+                label = "Line match confirmation"
                 val = (item.description[:60] if item else "")
-                reason = (
-                    f"Line match confidence {getattr(item, 'match_confidence', 'REVIEW_REQUIRED')}"
-                    if item
-                    else "Could not confidently match invoice line to PO"
-                )
+                can_confirm_match = bool(po and po.line_items)
+                if po and po.line_items:
+                    match_options = [
+                        {
+                            "line_no": p.line_no,
+                            "sku": (getattr(p, "part_number", None) or p.sku or f"Line #{p.line_no}"),
+                            "desc": p.description[:80],
+                            "unit_price": p.unit_price_usd,
+                        }
+                        for p in po.line_items
+                    ]
+                    matched_po = (
+                        next((p for p in po.line_items if p.line_no == item.po_line_ref), None)
+                        if (item and item.po_line_ref is not None)
+                        else None
+                    )
+                    if matched_po is not None:
+                        matched_po_line_no = matched_po.line_no
+                        matched_po_sku = (
+                            getattr(matched_po, "part_number", None)
+                            or matched_po.sku
+                            or f"Line #{matched_po.line_no}"
+                        )
+                        method_raw = getattr(item, "match_method", None) or "NORMALIZED_DESC"
+                        method_phrase = (
+                            "only line on PO and invoice"
+                            if method_raw == "SINGLE_LINE_FALLBACK"
+                            else "matched by line number & description"
+                            if method_raw == "LINE_NUMBER"
+                            else "matched by tariff code"
+                            if method_raw == "HS_ROOT"
+                            else "matched by description"
+                        )
+                        reason = (
+                            f"Needs your confirmation: invoice line {line_no} looks like "
+                            f"PO line {matched_po_sku} ({method_phrase})"
+                        )
+                    else:
+                        matched_po_line_no = po.line_items[0].line_no
+                        matched_po_sku = (
+                            getattr(po.line_items[0], "part_number", None)
+                            or po.line_items[0].sku
+                            or f"Line #{po.line_items[0].line_no}"
+                        )
+                        reason = (
+                            f"Needs your confirmation: invoice line {line_no} could not be matched automatically "
+                            "— choose the corresponding PO line"
+                        )
+                else:
+                    reason = f"Needs your confirmation: invoice line {line_no} requires PO line confirmation"
             elif attr == "description":
                 label = "Description"
                 val = (item.description if item else "")
@@ -313,8 +375,13 @@ def collect_review_fields(
                     label=label,
                     extracted_value=val or "Missing",
                     reason=reason,
-                    evidence=_match_evidence_for_field(evidence_pool, "inv", attr),
+                    evidence=_match_evidence_for_field(evidence_pool, "inv", attr, line_no=line_no),
                     highlight_cell=hl,
+                    matched_po_line_no=matched_po_line_no,
+                    matched_po_sku=matched_po_sku,
+                    match_options=match_options,
+                    can_confirm_match=can_confirm_match,
+                    confirmed=False,
                 )
             )
             continue
@@ -430,6 +497,7 @@ def _tag_unverified_findings(
                 f.description = prefix + f.description
             if f.body and not f.body.startswith(prefix):
                 f.body = prefix + f.body
+            f.portgate_summary = f.description or f.body
 
 
 # ---------------------------------------------------------------------------
@@ -744,6 +812,7 @@ def build_audit_response(
         "total_cartons_declared": inv.total_cartons_declared,
         "total_cartons": pl.total_cartons,
         "mid_code_derived": bool(mid_code),
+        "scanned_documents": list(getattr(packet, "scanned_documents", None) or []),
         "evidence_snippets": [e.model_dump(mode="json") for e in (getattr(packet, "evidence_snippets", None) or [])],
     }
 
@@ -772,5 +841,7 @@ def build_audit_response(
         extraction_confidence_pct=confidence_pct,
         low_confidence_fields=low_confidence_fields,
         review_fields=review_fields,
+        confirmed_line_matches=list(getattr(packet, "confirmed_line_matches", None) or []),
+        scanned_documents=list(getattr(packet, "scanned_documents", None) or []),
     )
 

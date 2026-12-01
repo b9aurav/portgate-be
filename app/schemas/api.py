@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 from app.schemas.domain import (
     AuditOverallStatus,
+    ConfirmedLineMatch,
     EvidenceSnippet,
     FindingCategory,
     ResolutionState,
@@ -47,13 +48,14 @@ class DiscrepancyItem(BaseModel):
     body: Optional[str] = None
     impact: Optional[str] = None
     fix: Optional[str] = None
+    portgate_summary: Optional[str] = None
     evidence: List[EvidenceSnippet] = Field(default_factory=list)
     unverified_data: bool = False
     unverified_fields: List[str] = Field(default_factory=list)
 
 
 class ReviewFieldDetail(BaseModel):
-    """Structured detail for a missing or needs-review extracted field (C1)."""
+    """Structured detail for a missing or needs-review extracted field (C1 / B2)."""
 
     field: str
     document: str
@@ -64,6 +66,11 @@ class ReviewFieldDetail(BaseModel):
     reason: str
     evidence: Optional[EvidenceSnippet] = None
     highlight_cell: Optional[str] = None
+    matched_po_line_no: Optional[int] = None
+    matched_po_sku: Optional[str] = None
+    match_options: List[Dict[str, Any]] = Field(default_factory=list)
+    can_confirm_match: bool = False
+    confirmed: bool = False
 
 
 class AuditSummary(BaseModel):
@@ -115,6 +122,8 @@ class AuditResponse(BaseModel):
     extraction_confidence_pct: float = 99.4
     low_confidence_fields: List[str] = Field(default_factory=list)
     review_fields: List[ReviewFieldDetail] = Field(default_factory=list)
+    confirmed_line_matches: List[ConfirmedLineMatch] = Field(default_factory=list)
+    scanned_documents: List[str] = Field(default_factory=list)
     supplier_token_hash: Optional[str] = None
     supplier_token: Optional[str] = None
 
@@ -146,4 +155,13 @@ class PatchResolutionRequest(BaseModel):
     resolution_reason_chip: Optional[str] = None
     resolution_note: Optional[str] = None
     actor_role: Literal["SUPPLIER_PORTAL", "BUYER_WORKBENCH"] = "BUYER_WORKBENCH"
+
+
+class ConfirmMatchRequest(BaseModel):
+    """Payload for POST /api/shipments/{token}/confirm-match (B2)."""
+
+    invoice_line_no: int = Field(ge=1)
+    po_line_no: int = Field(ge=1)
+    reason_chip: Optional[str] = None
+    note: Optional[str] = None
 

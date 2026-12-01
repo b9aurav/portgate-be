@@ -1072,16 +1072,31 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                     )
                 )
 
-        # Check 2c: Line-level PO matching (A2/A3/A5 + A6/B1/B2/B3/B5)
+        # Check 2c: Line-level PO matching (A2/A3/A5 + A6/B1/B2/B3/B5 + Confirm Match B2)
+        confirmed_map = {
+            c.invoice_line_no: c
+            for c in (getattr(packet, "confirmed_line_matches", None) or [])
+        }
+        po_by_line = {p.line_no: p for p in po.line_items}
+        po_uses_part_numbers = any(bool((getattr(p, "part_number", None) or "").strip()) for p in po.line_items)
+        missing_inv_part_lines: List[InvoiceLineItem] = []
+
         for idx, inv_item in enumerate(inv.line_items):
-            po_item, match_conf, match_method = _match_inv_line_to_po(
-                inv_item,
-                po.line_items,
-                total_inv_lines=len(inv.line_items),
-            )
-            if match_conf == "REVIEW_REQUIRED" or inv_item.match_confidence != "REVIEW_REQUIRED":
+            conf_entry = confirmed_map.get(inv_item.line_no)
+            if conf_entry is not None and conf_entry.po_line_no in po_by_line:
+                po_item = po_by_line[conf_entry.po_line_no]
+                match_conf, match_method = "HIGH", "BUYER_CONFIRMED"
+            else:
+                po_item, match_conf, match_method = _match_inv_line_to_po(
+                    inv_item,
+                    po.line_items,
+                    total_inv_lines=len(inv.line_items),
+                )
+            if match_conf == "REVIEW_REQUIRED" or inv_item.match_confidence != "REVIEW_REQUIRED" or match_method == "BUYER_CONFIRMED":
                 inv_item.match_confidence = match_conf
             inv_item.match_method = match_method
+            if po_uses_part_numbers and not (getattr(inv_item, "part_number", None) or "").strip():
+                missing_inv_part_lines.append(inv_item)
             if not po_item:
                 unmatched_inv_lines.add(inv_item.line_no)
                 inv_item.po_line_ref = None
@@ -1390,6 +1405,48 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 passed_checks.append(
                     f"Line #{inv_item.line_no} 6-digit HS root aligns ({inv_hsn_root})"
                 )
+
+        # B3. RULE-C10-PARTNO-MISSING (ADVISORY) — PO lines carry SKU/part numbers absent on Invoice
+        if po_uses_part_numbers and missing_inv_part_lines:
+            part_sev = config.get_partno_missing_severity()
+            line_refs = ", ".join(f"#{l.line_no}" for l in missing_inv_part_lines)
+            po_skus = ", ".join(
+                (getattr(p, "part_number", None) or p.sku)
+                for p in po.line_items
+                if (getattr(p, "part_number", None) or p.sku)
+            )
+            desc_pn = "The invoice does not show the buyer's part number on these lines. Please add it so lines can be matched automatically."
+            hl_pn = [f"inv-desc{l.line_no}" for l in missing_inv_part_lines] + [
+                f"po-hts{p.line_no}" for p in po.line_items
+            ]
+            findings.append(
+                DiscrepancyItem(
+                    id="DISC-PARTNO-MISSING",
+                    rule_id="RULE-C10-PARTNO-MISSING",
+                    category="COMPLIANCE_ADVISORY",
+                    severity=part_sev,
+                    sev=_sev_short(part_sev),
+                    title=f"Buyer Part Numbers Missing on Commercial Invoice (Lines {line_refs})",
+                    description=desc_pn,
+                    body=desc_pn,
+                    impact="Without buyer part numbers on the invoice, line matching relies on descriptions and can require buyer confirmation.",
+                    fix="Please add the buyer's part number / SKU column to the Commercial Invoice so lines can be matched automatically.",
+                    source_doc_a="Buyer PO",
+                    source_field_a="line_items.part_number",
+                    source_val_a=po_skus or "Part numbers declared",
+                    source_doc_b="Commercial Invoice",
+                    source_field_b="line_items.part_number",
+                    source_val_b=f"Missing on lines {line_refs}",
+                    highlight_cells=hl_pn,
+                    cells=hl_pn,
+                    locs=[["inv", "Commercial Invoice"], ["po", "Buyer PO"]],
+                    recommended_actions=[
+                        "Request supplier to include buyer part numbers / SKUs on the Commercial Invoice",
+                    ],
+                )
+            )
+        elif po_uses_part_numbers and inv.line_items:
+            passed_checks.append("Buyer part numbers declared on all Commercial Invoice lines")
 
         # A3 Header Total Fallback when any invoice line was unmatched
         if unmatched_inv_lines:
@@ -1841,10 +1898,16 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
                 )
             )
 
-    # Attach extracted EvidenceSnippets to matching findings (C3)
-    evidence_pool = list(getattr(packet, "evidence_snippets", None) or [])
+    # Attach verified EvidenceSnippets cleanly by rule + matched line IDs, and mark PortGate summary (A1/A3)
+    evidence_pool = [
+        ev for ev in (getattr(packet, "evidence_snippets", None) or [])
+        if getattr(ev, "verified", True)
+    ]
+    for f in findings:
+        if not getattr(f, "portgate_summary", None):
+            f.portgate_summary = f.description or f.body or f.title
     if evidence_pool:
-        _attach_evidence_to_findings(findings, evidence_pool)
+        _attach_evidence_to_findings(findings, evidence_pool, inv=inv, po=po, pl=pl)
 
     # Compile Passed Checks (rule-driven, no invented facts)
     if not any(d.id.startswith("DISC-MATH") for d in findings) and inv.line_items:
@@ -1874,50 +1937,215 @@ def run_deterministic_lint(packet: ShipmentPacket) -> Tuple[List[DiscrepancyItem
 def _attach_evidence_to_findings(
     findings: List[DiscrepancyItem],
     evidence_pool: List[EvidenceSnippet],
+    inv: Optional[CommercialInvoice] = None,
+    po: Optional[BuyerPO] = None,
+    pl: Optional[PackingList] = None,
 ) -> None:
-    """Associates relevant EvidenceSnippets from the packet with each finding."""
-    key_map = {
-        "RULE-C01-PO-REFERENCE-MISMATCH": ("po_number", "buyer_po_ref"),
-        "RULE-C02-SUPPLIER-IDENTITY-MISMATCH": ("exporter_name", "supplier"),
-        "RULE-D00": ("carton", "weight"),
-        "RULE-D01": ("carton", "ctns"),
-        "RULE-D02": ("weight", "net_wt", "gross_wt"),
-        "RULE-D03": ("gross_wt", "weight"),
-        "RULE-D04": ("uom", "rate"),
-        "RULE-D05": ("line_total", "rate", "total"),
-        "RULE-D06": ("total", "rate"),
-        "RULE-D07": ("weight", "net_wt", "gross_wt"),
-        "RULE-C00": ("part_number", "desc", "rate"),
-        "RULE-V01": ("rate", "price", "amend"),
-        "RULE-V02": ("qty", "quantity", "rate", "tolerance"),
-        "RULE-V03": ("incoterm",),
-        "RULE-V04": ("currency",),
-        "RULE-V05": ("qty", "quantity", "overship", "amend", "rate"),
-        "RULE-V06": ("line_total", "total", "amend", "rate"),
-        "RULE-V07": ("total", "incoterm"),
-        "RULE-C01-WCO-HS6-DIVERGENCE": ("hsn", "hts", "hs"),
-        "RULE-C02-EXPORT-GST-ROUTE": ("lut", "gst", "tax"),
-        "RULE-C03": ("desc",),
-        "RULE-C04": ("amend",),
-        "RULE-C05": ("pcs_per_carton", "pallet", "alloc"),
-        "RULE-C06": ("freight", "incoterm"),
-        "RULE-C07": ("required_doc", "documents"),
-        "RULE-C08": ("legacy", "copied"),
-        "RULE-C09": ("carton", "ctns", "qty"),
-    }
-    for f in findings:
-        matched: List[EvidenceSnippet] = []
-        # Match exact rule_id first, then prefix
-        prefixes = key_map.get(f.rule_id) or next(
-            (v for k, v in key_map.items() if f.rule_id.startswith(k)),
-            (),
-        )
+    """
+    A3 Deterministic finding-to-evidence mapper.
+    Maps each finding ONLY to verbatim document snippets for the exact document(s),
+    row type (line vs header total vs table header), and matched line IDs that caused it.
+    Never matches across unrelated lines.
+    """
+    inv_by_line = {it.line_no: (idx, it) for idx, it in enumerate(inv.line_items)} if inv else {}
+    po_by_line = {it.line_no: (idx, it) for idx, it in enumerate(po.line_items)} if po else {}
+    pl_by_line = {it.line_no: (idx, it) for idx, it in enumerate(pl.items)} if pl else {}
+
+    def _ev_line(ev: EvidenceSnippet) -> Optional[int]:
+        if getattr(ev, "line", None) is not None:
+            return int(ev.line)
+        m = re.search(r"\[(\d+)\]", ev.field or "")
+        if m:
+            idx = int(m.group(1))
+            if ev.doc == "inv" and inv and idx < len(inv.line_items):
+                return inv.line_items[idx].line_no
+            if ev.doc == "po" and po and idx < len(po.line_items):
+                return po.line_items[idx].line_no
+            if ev.doc == "pl" and pl and idx < len(pl.items):
+                return pl.items[idx].line_no
+            return idx + 1
+        return None
+
+    def _select(
+        *,
+        doc: Optional[str] = None,
+        line: Optional[int] = None,
+        field_contains: Optional[tuple[str, ...]] = None,
+        exclude_field_contains: Optional[tuple[str, ...]] = None,
+    ) -> List[EvidenceSnippet]:
+        out: List[EvidenceSnippet] = []
         for ev in evidence_pool:
-            fld = ev.field.lower()
-            if any(p in fld for p in prefixes) or fld in (f.source_field_a.lower(), f.source_field_b.lower()):
-                matched.append(ev)
-        if matched:
-            f.evidence = matched[:4]
+            if doc and ev.doc != doc:
+                continue
+            fld = (ev.field or "").lower()
+            if field_contains and not any(tok in fld for tok in field_contains):
+                continue
+            if exclude_field_contains and any(tok in fld for tok in exclude_field_contains):
+                continue
+            if line is not None and _ev_line(ev) != line:
+                continue
+            out.append(ev)
+        return out
+
+    def _inv_line_evidence(inv_line_no: int) -> List[EvidenceSnippet]:
+        rows = _select(doc="inv", line=inv_line_no, field_contains=("row",), exclude_field_contains=("weights",))
+        if rows:
+            return rows
+        return _select(doc="inv", line=inv_line_no, exclude_field_contains=("weights", "total"))
+
+    def _inv_weight_evidence(inv_line_no: int) -> List[EvidenceSnippet]:
+        wrows = _select(doc="inv", line=inv_line_no, field_contains=("weights_row", "weights"))
+        return wrows or _inv_line_evidence(inv_line_no)
+
+    def _po_line_evidence(po_line_no: int) -> List[EvidenceSnippet]:
+        rows = _select(doc="po", line=po_line_no, field_contains=("row",))
+        return rows or _select(doc="po", line=po_line_no)
+
+    def _pl_line_evidence(pl_line_no: int) -> List[EvidenceSnippet]:
+        rows = _select(doc="pl", line=pl_line_no, field_contains=("row", "weights"))
+        return rows or _select(doc="pl", line=pl_line_no)
+
+    def _dedup(items: List[EvidenceSnippet], limit: int = 6) -> List[EvidenceSnippet]:
+        seen: set[tuple[str, int, str]] = set()
+        res: List[EvidenceSnippet] = []
+        for ev in items:
+            key = (ev.doc, int(ev.page or 1), (ev.snippet or "").strip())
+            if key in seen or not key[2]:
+                continue
+            seen.add(key)
+            res.append(ev)
+            if len(res) >= limit:
+                break
+        return res
+
+    wt_tol = config.get_weight_xdoc_epsilon_kg()
+
+    for f in findings:
+        rid = f.rule_id or ""
+        fid = f.id or ""
+        matched: List[EvidenceSnippet] = []
+
+        # Extract line number from finding ID/field if line-specific
+        m_id = re.search(r"-(\d+)$", fid)
+        m_src = re.search(r"Line #(\d+)", f.source_field_a or f.title or "")
+        line_num = int(m_id.group(1)) if m_id else (int(m_src.group(1)) if m_src else None)
+
+        if rid == "RULE-D01-CARTON-SYNC":
+            # Invoice carton total row + PL carton total row + per-line carton mismatch rows
+            matched.extend(_select(doc="inv", field_contains=("cartons_total_row", "weights_total_row", "total_cartons")))
+            matched.extend(_select(doc="pl", field_contains=("cartons_total_row", "weights_total_row", "total_cartons")))
+            if inv and pl:
+                for inv_it in inv.line_items:
+                    pl_it = _match_pl_line_to_inv(inv_it, pl.items)
+                    if (
+                        pl_it is not None
+                        and inv_it.carton_count is not None
+                        and inv_it.carton_count > 0
+                        and pl_it.carton_count > 0
+                        and int(inv_it.carton_count) != int(pl_it.carton_count)
+                    ):
+                        matched.extend(_inv_weight_evidence(inv_it.line_no))
+                        matched.extend(_pl_line_evidence(pl_it.line_no))
+
+        elif rid in ("RULE-D02-WEIGHT-PHYSICS", "RULE-D02B-WEIGHT-EQUALITY"):
+            target_doc = "pl" if "packing list" in (f.source_doc_a or "").lower() else "inv"
+            if line_num is not None:
+                if target_doc == "inv":
+                    matched.extend(_inv_weight_evidence(line_num))
+                else:
+                    matched.extend(_pl_line_evidence(line_num))
+            else:
+                matched.extend(_select(doc=target_doc, field_contains=("weights_total_row", "total_gross_weight", "total_net_weight")))
+
+        elif rid == "RULE-D03-GROSS-WT-SYNC":
+            matched.extend(_select(doc="inv", field_contains=("weights_total_row", "total_gross_weight")))
+            matched.extend(_select(doc="pl", field_contains=("weights_total_row", "total_gross_weight")))
+
+        elif rid == "RULE-D07-WEIGHT-XDOC":
+            if inv and pl:
+                for inv_it in inv.line_items:
+                    pl_it = _match_pl_line_to_inv(inv_it, pl.items)
+                    if pl_it is None:
+                        continue
+                    net_diff = (
+                        inv_it.net_weight_kg is not None
+                        and pl_it.net_weight_kg is not None
+                        and abs(inv_it.net_weight_kg - pl_it.net_weight_kg) > wt_tol
+                    )
+                    gross_diff = (
+                        inv_it.gross_weight_kg is not None
+                        and pl_it.gross_weight_kg is not None
+                        and abs(inv_it.gross_weight_kg - pl_it.gross_weight_kg) > wt_tol
+                    )
+                    if net_diff or gross_diff:
+                        matched.extend(_inv_weight_evidence(inv_it.line_no))
+                        matched.extend(_pl_line_evidence(pl_it.line_no))
+            matched.extend(_select(doc="inv", field_contains=("weights_total_row",)))
+            matched.extend(_select(doc="pl", field_contains=("weights_total_row",)))
+
+        elif rid in (
+            "RULE-V01-PO-PRICE-VARIANCE",
+            "RULE-V02-PO-QTY-TOLERANCE",
+            "RULE-V05-PO-OVERSHIPMENT",
+            "RULE-V06-LINE-TOTAL-VS-PO",
+            "RULE-C01-WCO-HS6-DIVERGENCE",
+        ) and line_num is not None:
+            matched.extend(_inv_line_evidence(line_num))
+            inv_pair = inv_by_line.get(line_num)
+            po_lno = inv_pair[1].po_line_ref if inv_pair else None
+            if po_lno is not None:
+                matched.extend(_po_line_evidence(po_lno))
+                matched.extend(_select(doc="po", line=po_lno, field_contains=("amend",)))
+                if not _select(doc="po", line=po_lno, field_contains=("amend",)):
+                    matched.extend(_select(doc="po", field_contains=("amend", "tolerance")))
+
+        elif rid == "RULE-D04-UOM-CONSISTENCY" and line_num is not None:
+            matched.extend(_inv_line_evidence(line_num))
+            inv_pair = inv_by_line.get(line_num)
+            if inv_pair and pl:
+                pl_it = _match_pl_line_to_inv(inv_pair[1], pl.items)
+                if pl_it is not None:
+                    matched.extend(_pl_line_evidence(pl_it.line_no))
+
+        elif rid in ("RULE-D05-LINE-TOTAL-ARITHMETIC", "RULE-C03-CBP-VAGUE-CARGO-DESC", "RULE-C00-UNORDERED-ITEM") and line_num is not None:
+            matched.extend(_inv_line_evidence(line_num))
+
+        elif rid == "RULE-C09-PL-NO-LINE-QTY":
+            matched.extend(_select(doc="pl", field_contains=("table_header_row", "header")))
+
+        elif rid == "RULE-C10-PARTNO-MISSING":
+            matched.extend(_select(doc="inv", field_contains=("table_header_row",)))
+            for p_it in (po.line_items if po else []):
+                if getattr(p_it, "part_number", None):
+                    matched.extend(_po_line_evidence(p_it.line_no))
+            for i_it in (inv.line_items if inv else []):
+                if not (getattr(i_it, "part_number", None) or "").strip():
+                    matched.extend(_inv_line_evidence(i_it.line_no))
+
+        elif rid == "RULE-V03-INCOTERM-VALUATION":
+            matched.extend(_select(field_contains=("incoterm",)))
+        elif rid == "RULE-V04-CURRENCY-CONSISTENCY":
+            matched.extend(_select(field_contains=("currency",)))
+        elif rid == "RULE-C02-EXPORT-GST-ROUTE":
+            matched.extend(_select(doc="inv", field_contains=("lut", "gst", "tax")))
+        elif rid == "RULE-C04-AMENDMENT-NOT-REFERENCED":
+            matched.extend(_select(field_contains=("amend",)))
+        elif rid == "RULE-C05-PACKING-CONFIG-VS-PO":
+            matched.extend(_select(field_contains=("packing", "pcs_per_carton", "pallet", "alloc", "ispm")))
+        elif rid == "RULE-C06-CIF-FREIGHT-NOT-ITEMIZED":
+            matched.extend(_select(doc="inv", field_contains=("freight", "incoterm")))
+        elif rid == "RULE-C07-REQUIRED-DOCS-CHECKLIST":
+            matched.extend(_select(doc="po", field_contains=("required_doc", "documents")))
+        elif rid == "RULE-C08-COPIED-PRIOR-DESCRIPTION":
+            matched.extend(_select(doc="inv", field_contains=("legacy", "copied")))
+        elif rid == "RULE-C01-PO-REFERENCE-MISMATCH":
+            matched.extend(_select(field_contains=("po_number", "buyer_po_ref")))
+        elif rid == "RULE-C02-SUPPLIER-IDENTITY-MISMATCH":
+            matched.extend(_select(field_contains=("exporter_name", "supplier")))
+        elif rid == "RULE-D06-HEADER-LINE-SUM-SYNC":
+            matched.extend(_select(doc="inv", field_contains=("total", "invoice_total")))
+
+        f.evidence = _dedup(matched, limit=6)
 
 
 def run_deterministic_audit(

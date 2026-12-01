@@ -170,6 +170,18 @@ WEIGHT_XDOC_EPSILON_KG: float = 0.5
 WEIGHT_XDOC_SEVERITY: str = os.getenv("WEIGHT_XDOC_SEVERITY", "critical").strip().lower()
 WEIGHT_EQUALITY_SEVERITY: str = os.getenv("WEIGHT_EQUALITY_SEVERITY", "advisory").strip().lower()
 PL_NO_QTY_SEVERITY: str = os.getenv("PL_NO_QTY_SEVERITY", "advisory").strip().lower()
+PARTNO_MISSING_SEVERITY: str = os.getenv("PARTNO_MISSING_SEVERITY", "advisory").strip().lower()
+
+
+def is_mock_extraction_enabled() -> bool:
+    """
+    Test-only flag allowing offline deterministic extraction against local/fixture PDFs
+    without calling Gemini. Strictly ignored when running in any production environment.
+    """
+    for env_key in ("ENVIRONMENT", "APP_ENV", "ENV", "PORTGATE_ENV", "VERCEL_ENV", "NODE_ENV"):
+        if (os.getenv(env_key) or "").strip().lower() == "production":
+            return False
+    return os.getenv("MOCK_EXTRACTION", "").strip().lower() in ("true", "1", "yes", "on")
 
 
 def _resolve_rule_severity(env_name: str, constant_default: str) -> str:
@@ -241,6 +253,10 @@ def get_weight_equality_severity() -> str:
 
 def get_pl_no_qty_severity() -> str:
     return _resolve_rule_severity("PL_NO_QTY_SEVERITY", PL_NO_QTY_SEVERITY)
+
+
+def get_partno_missing_severity() -> str:
+    return _resolve_rule_severity("PARTNO_MISSING_SEVERITY", PARTNO_MISSING_SEVERITY)
 
 
 # ---------------------------------------------------------------------------
