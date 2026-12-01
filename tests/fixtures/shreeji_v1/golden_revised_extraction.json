@@ -55,21 +55,129 @@
     "evidence_snippets": [
       {
         "field": "metadata.po_tolerance_pct",
-        "snippet": "Split-shipment tolerance configured by buyer: +/- 5% of open balance.",
+        "snippet": "Note: Split-shipment tolerance configured by buyer: +/- 5% of open balance.",
         "page": 1,
         "doc": "po"
       },
       {
-        "field": "inv_lines[1].rate",
-        "snippet": "2 LADIES COTTON PIQUE COLLAR T-SHIRT WHITE 6106.10.00 2050 6.00 PCS 12300.00",
+        "field": "po_lines[0].row",
+        "snippet": "PCR-M-TEE-NVY-L Men's 100% Combed Cotton Crewneck Tee (Knitted) 6109.10.0012 2000 0 2000 4.50 9000.00",
+        "page": 1,
+        "doc": "po",
+        "line": 1,
+        "line_label": "PO Line 1 (PCR-M-TEE-NVY-L)"
+      },
+      {
+        "field": "po_lines[1].row",
+        "snippet": "PCR-W-POLO-WHT-M Women's Pique Polo Shirt 6106.10.0010 5000 3000 2000 6.00 12000.00",
+        "page": 1,
+        "doc": "po",
+        "line": 2,
+        "line_label": "PO Line 2 (PCR-W-POLO-WHT-M)"
+      },
+      {
+        "field": "po_lines[2].row",
+        "snippet": "PCR-H-HOOD-GRY-XL Heavyweight Fleece Pullover Hoodie 6110.20.2079 1000 0 1000 11.00 11000.00",
+        "page": 1,
+        "doc": "po",
+        "line": 3,
+        "line_label": "PO Line 3 (PCR-H-HOOD-GRY-XL)"
+      },
+      {
+        "field": "inv.table_header_row",
+        "snippet": "Sl SKU Description of Goods HSN/SAC Qty Rate Per Amount",
         "page": 1,
         "doc": "inv"
       },
       {
-        "field": "inv_lines[2].weights",
-        "snippet": "Line 3 FLEECE PULLOVER HOODIE HEAVY GREY XL 38 580.00 620.00",
+        "field": "inv_lines[0].row",
+        "snippet": "1 PCR-M-TEE-NVY-L Men's 100% Combed Cotton Crewneck Tee (Knitted) 6109.10.00 2000 4.50 PCS 9000.00",
+        "page": 1,
+        "doc": "inv",
+        "line": 1,
+        "line_label": "Inv Line 1"
+      },
+      {
+        "field": "inv_lines[1].row",
+        "snippet": "2 PCR-W-POLO-WHT-M Women's Pique Polo Shirt 6106.10.00 2050 6.00 PCS 12300.00",
+        "page": 1,
+        "doc": "inv",
+        "line": 2,
+        "line_label": "Inv Line 2"
+      },
+      {
+        "field": "inv_lines[2].row",
+        "snippet": "3 PCR-H-HOOD-GRY-XL Heavyweight Fleece Pullover Hoodie 6110.20.00 1000 11.00 PCS 11000.00",
+        "page": 1,
+        "doc": "inv",
+        "line": 3,
+        "line_label": "Inv Line 3"
+      },
+      {
+        "field": "inv_lines[0].weights_row",
+        "snippet": "Line 1 PCR-M-TEE-NVY-L Men's Crewneck Tee (Knitted) 40 380.00 420.00",
+        "page": 1,
+        "doc": "inv",
+        "line": 1,
+        "line_label": "Inv Line 1 Weight Row"
+      },
+      {
+        "field": "inv_lines[1].weights_row",
+        "snippet": "Line 2 PCR-W-POLO-WHT-M Women's Pique Polo Shirt 30 410.00 450.00",
+        "page": 1,
+        "doc": "inv",
+        "line": 2,
+        "line_label": "Inv Line 2 Weight Row"
+      },
+      {
+        "field": "inv_lines[2].weights_row",
+        "snippet": "Line 3 PCR-H-HOOD-GRY-XL Heavyweight Fleece Pullover Hoodie 38 580.00 620.00",
+        "page": 1,
+        "doc": "inv",
+        "line": 3,
+        "line_label": "Inv Line 3 Weight Row"
+      },
+      {
+        "field": "inv.weights_total_row",
+        "snippet": "Total Total Cartons & Weight 108 1370.00 1490.00",
         "page": 1,
         "doc": "inv"
+      },
+      {
+        "field": "pl.table_header_row",
+        "snippet": "Line SKU Description of Goods Qty (PCS) Cartons (CTNS) Net Wt (KGS) Gross Wt (KGS)",
+        "page": 1,
+        "doc": "pl"
+      },
+      {
+        "field": "pl_lines[0].row",
+        "snippet": "1 PCR-M-TEE-NVY-L Men's 100% Combed Cotton Crewneck Tee (Knitted) 2000 40 380.00 420.00",
+        "page": 1,
+        "doc": "pl",
+        "line": 1,
+        "line_label": "PL Line 1"
+      },
+      {
+        "field": "pl_lines[1].row",
+        "snippet": "2 PCR-W-POLO-WHT-M Women's Pique Polo Shirt 2050 30 410.00 450.00",
+        "page": 1,
+        "doc": "pl",
+        "line": 2,
+        "line_label": "PL Line 2"
+      },
+      {
+        "field": "pl_lines[2].row",
+        "snippet": "3 PCR-H-HOOD-GRY-XL Heavyweight Fleece Pullover Hoodie 1000 38 580.00 620.00",
+        "page": 1,
+        "doc": "pl",
+        "line": 3,
+        "line_label": "PL Line 3"
+      },
+      {
+        "field": "pl.weights_total_row",
+        "snippet": "TOTAL All Lines 5050 108 1370.00 1490.00",
+        "page": 1,
+        "doc": "pl"
       }
     ]
   },
@@ -77,7 +185,7 @@
     {
       "line_no": 1,
       "sku": "PCR-M-TEE-NVY-L",
-      "part_number": null,
+      "part_number": "PCR-M-TEE-NVY-L",
       "drawing_number": null,
       "desc": "Men's 100% Combed Cotton Crewneck Tee (Knitted)",
       "hts": "6109.10.0012",
@@ -85,12 +193,14 @@
       "prior": 0,
       "open": 2000,
       "price": 4.5,
-      "line_value": 9000.0
+      "line_value": 9000.0,
+      "source_page": 1,
+      "source_text": "PCR-M-TEE-NVY-L Men's 100% Combed Cotton Crewneck Tee (Knitted) 6109.10.0012 2000 0 2000 4.50 9000.00"
     },
     {
       "line_no": 2,
       "sku": "PCR-W-POLO-WHT-M",
-      "part_number": null,
+      "part_number": "PCR-W-POLO-WHT-M",
       "drawing_number": null,
       "desc": "Women's Pique Polo Shirt",
       "hts": "6106.10.0010",
@@ -98,12 +208,14 @@
       "prior": 3000,
       "open": 2000,
       "price": 6.0,
-      "line_value": 12000.0
+      "line_value": 12000.0,
+      "source_page": 1,
+      "source_text": "PCR-W-POLO-WHT-M Women's Pique Polo Shirt 6106.10.0010 5000 3000 2000 6.00 12000.00"
     },
     {
       "line_no": 3,
       "sku": "PCR-H-HOOD-GRY-XL",
-      "part_number": null,
+      "part_number": "PCR-H-HOOD-GRY-XL",
       "drawing_number": null,
       "desc": "Heavyweight Fleece Pullover Hoodie",
       "hts": "6110.20.2079",
@@ -111,13 +223,15 @@
       "prior": 0,
       "open": 1000,
       "price": 11.0,
-      "line_value": 11000.0
+      "line_value": 11000.0,
+      "source_page": 1,
+      "source_text": "PCR-H-HOOD-GRY-XL Heavyweight Fleece Pullover Hoodie 6110.20.2079 1000 0 1000 11.00 11000.00"
     }
   ],
   "inv_lines": [
     {
       "line_no": 1,
-      "part_number": null,
+      "part_number": "PCR-M-TEE-NVY-L",
       "drawing_number": null,
       "desc": "Men's 100% Combed Cotton Crewneck Tee (Knitted)",
       "hsn": "6109.10.00",
@@ -126,11 +240,14 @@
       "line_total": 9000.0,
       "net_wt_kg": 380.0,
       "gross_wt_kg": 420.0,
-      "ctns": 40
+      "ctns": 40,
+      "source_page": 1,
+      "source_text": "1 PCR-M-TEE-NVY-L Men's 100% Combed Cotton Crewneck Tee (Knitted) 6109.10.00 2000 4.50 PCS 9000.00",
+      "weight_source_text": "Line 1 PCR-M-TEE-NVY-L Men's Crewneck Tee (Knitted) 40 380.00 420.00"
     },
     {
       "line_no": 2,
-      "part_number": null,
+      "part_number": "PCR-W-POLO-WHT-M",
       "drawing_number": null,
       "desc": "Women's Pique Polo Shirt",
       "hsn": "6106.10.00",
@@ -139,11 +256,14 @@
       "line_total": 12300.0,
       "net_wt_kg": 410.0,
       "gross_wt_kg": 450.0,
-      "ctns": 30
+      "ctns": 30,
+      "source_page": 1,
+      "source_text": "2 PCR-W-POLO-WHT-M Women's Pique Polo Shirt 6106.10.00 2050 6.00 PCS 12300.00",
+      "weight_source_text": "Line 2 PCR-W-POLO-WHT-M Women's Pique Polo Shirt 30 410.00 450.00"
     },
     {
       "line_no": 3,
-      "part_number": null,
+      "part_number": "PCR-H-HOOD-GRY-XL",
       "drawing_number": null,
       "desc": "Heavyweight Fleece Pullover Hoodie",
       "hsn": "6110.20.00",
@@ -152,42 +272,51 @@
       "line_total": 11000.0,
       "net_wt_kg": 580.0,
       "gross_wt_kg": 620.0,
-      "ctns": 38
+      "ctns": 38,
+      "source_page": 1,
+      "source_text": "3 PCR-H-HOOD-GRY-XL Heavyweight Fleece Pullover Hoodie 6110.20.00 1000 11.00 PCS 11000.00",
+      "weight_source_text": "Line 3 PCR-H-HOOD-GRY-XL Heavyweight Fleece Pullover Hoodie 38 580.00 620.00"
     }
   ],
   "pl_lines": [
     {
       "line_no": 1,
-      "part_number": null,
+      "part_number": "PCR-M-TEE-NVY-L",
       "drawing_number": null,
       "desc": "Men's 100% Combed Cotton Crewneck Tee (Knitted)",
       "qty": 2000,
       "ctns": 40,
-      "pcs_per_carton": 50,
+      "pcs_per_carton": null,
       "net_wt_kg": 380.0,
-      "gross_wt_kg": 420.0
+      "gross_wt_kg": 420.0,
+      "source_page": 1,
+      "source_text": "1 PCR-M-TEE-NVY-L Men's 100% Combed Cotton Crewneck Tee (Knitted) 2000 40 380.00 420.00"
     },
     {
       "line_no": 2,
-      "part_number": null,
+      "part_number": "PCR-W-POLO-WHT-M",
       "drawing_number": null,
       "desc": "Women's Pique Polo Shirt",
       "qty": 2050,
       "ctns": 30,
       "pcs_per_carton": null,
       "net_wt_kg": 410.0,
-      "gross_wt_kg": 450.0
+      "gross_wt_kg": 450.0,
+      "source_page": 1,
+      "source_text": "2 PCR-W-POLO-WHT-M Women's Pique Polo Shirt 2050 30 410.00 450.00"
     },
     {
       "line_no": 3,
-      "part_number": null,
+      "part_number": "PCR-H-HOOD-GRY-XL",
       "drawing_number": null,
       "desc": "Heavyweight Fleece Pullover Hoodie",
       "qty": 1000,
       "ctns": 38,
       "pcs_per_carton": null,
       "net_wt_kg": 580.0,
-      "gross_wt_kg": 620.0
+      "gross_wt_kg": 620.0,
+      "source_page": 1,
+      "source_text": "3 PCR-H-HOOD-GRY-XL Heavyweight Fleece Pullover Hoodie 1000 38 580.00 620.00"
     }
   ]
 }

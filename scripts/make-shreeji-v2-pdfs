@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""
+Generate synthetic Shreeji Textiles Rev v2 PDFs (Invoice v2 & Packing List v2)
+matching the corrected v2 specification in docs/shreeji-v2-spec.md.
+
+Usage:
+    python scripts/make-shreeji-v2-pdfs
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+from fpdf import FPDF
+
+
+DEFAULT_OUT_DIR = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "shreeji_v1"
+
+
+def create_tally_invoice_v2_pdf(filename: Path) -> None:
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Times", "B", 13)
+    pdf.cell(0, 6, "EXPORT COMMERCIAL INVOICE (REVISED V2)", align="C", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Times", "", 8)
+    pdf.cell(0, 5, "SUPPLY MEANT FOR EXPORT UNDER LUT WITHOUT PAYMENT OF IGST", align="C", new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(2)
+
+    pdf.set_font("Times", "", 8.5)
+    pdf.cell(95, 5, "Exporter: Shreeji Textiles & Apparel Pvt. Ltd.", border="LTR")
+    pdf.cell(0, 5, "Invoice No: SHR/EXP/26-27/0412 | Date: 14-Oct-2026", border="LTR", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.cell(95, 5, "Plot 2301, GIDC Pandesara, Surat, Gujarat 394221", border="LR")
+    pdf.cell(0, 5, "Buyer's PO: PO-PCR-45012 | Ref: SHP-2026-8841", border="LR", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.cell(95, 5, "Country: IN | GSTIN: 24AABCS1429B1Z5 | IEC: 5214098211", border="LR")
+    pdf.cell(0, 5, "Port of Loading: INMUN1 | Port of Discharge: USLAX", border="LR", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.cell(95, 5, "LUT ARN: AD240426009182Z", border="LBR")
+    pdf.cell(0, 5, "Incoterm: FOB Mundra | Currency: USD", border="LBR", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.cell(0, 6, "Consignee: Pacific Coast Retail Group LLC, Los Angeles, CA, USA", border=1, new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(3)
+
+    headers = ["Sl", "SKU", "Description of Goods", "HSN/SAC", "Qty", "Rate", "Per", "Amount"]
+    widths = [8, 34, 64, 20, 14, 16, 12, 22]
+
+    pdf.set_font("Times", "B", 7.5)
+    for h, w in zip(headers, widths):
+        pdf.cell(w, 6, h, border=1)
+    pdf.ln()
+
+    inv_rows = [
+        ["1", "PCR-M-TEE-NVY-L", "Men's 100% Combed Cotton Crewneck Tee (Knitted)", "6109.10.00", "2000", "4.50", "PCS", "9000.00"],
+        ["2", "PCR-W-POLO-WHT-M", "Women's Pique Polo Shirt", "6106.10.00", "2050", "6.00", "PCS", "12300.00"],
+        ["3", "PCR-H-HOOD-GRY-XL", "Heavyweight Fleece Pullover Hoodie", "6110.20.00", "1000", "11.00", "PCS", "11000.00"],
+        ["", "", "IGST @ 0% (Export Under LUT/Bond) - E.&O.E.", "", "", "", "", "0.00"],
+        ["", "", "Total Invoice Value (USD)", "", "5050", "", "", "32300.00"],
+    ]
+
+    pdf.set_font("Times", "", 7.2)
+    for r in inv_rows:
+        for val, w in zip(r, widths):
+            pdf.cell(w, 6, val, border=1)
+        pdf.ln()
+
+    pdf.ln(4)
+    pdf.set_font("Times", "B", 9)
+    pdf.cell(0, 6, "Weight & Carton Statement (Per Line Item)", new_x="LMARGIN", new_y="NEXT")
+
+    w_headers = ["Line", "Item Reference", "Cartons (CTNS)", "Net Wt (KGS)", "Gross Wt (KGS)"]
+    w_widths = [15, 85, 30, 30, 30]
+    pdf.set_font("Times", "B", 8)
+    for h, w in zip(w_headers, w_widths):
+        pdf.cell(w, 6, h, border=1)
+    pdf.ln()
+
+    w_rows = [
+        ["Line 1", "PCR-M-TEE-NVY-L Men's Crewneck Tee (Knitted)", "40", "380.00", "420.00"],
+        ["Line 2", "PCR-W-POLO-WHT-M Women's Pique Polo Shirt", "30", "410.00", "450.00"],
+        ["Line 3", "PCR-H-HOOD-GRY-XL Heavyweight Fleece Pullover Hoodie", "38", "580.00", "620.00"],
+        ["Total", "Total Cartons & Weight", "108", "1370.00", "1490.00"],
+    ]
+    pdf.set_font("Times", "", 7.8)
+    for r in w_rows:
+        for val, w in zip(r, w_widths):
+            pdf.cell(w, 6, val, border=1)
+        pdf.ln()
+
+    pdf.ln(5)
+    pdf.set_font("Times", "", 8)
+    pdf.cell(0, 5, "Declaration: We declare that this invoice shows the actual price of the goods described. Authorised Signatory.", new_x="LMARGIN", new_y="NEXT")
+    pdf.output(str(filename))
+    print(f"[OK] Created {filename}")
+
+
+def create_packing_list_v2_pdf(filename: Path) -> None:
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 13)
+    pdf.cell(0, 7, "PACKING LIST (REVISED V2)", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.set_font("Helvetica", "", 9)
+    pdf.cell(100, 5, "Packing List No: SHR/PL/0412 | Date: 14-Oct-2026")
+    pdf.cell(0, 5, "Invoice Ref: SHR/EXP/26-27/0412 | PO: PO-PCR-45012", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 5, "Shipper: Shreeji Textiles & Apparel Pvt. Ltd., Surat | Consignee: Pacific Coast Retail Group LLC", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 5, "Port of Loading: INMUN1 | Port of Discharge: USLAX | Shipment Ref: SHP-2026-8841", new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(4)
+
+    headers = ["Line", "SKU", "Description of Goods", "Qty (PCS)", "Cartons (CTNS)", "Net Wt (KGS)", "Gross Wt (KGS)"]
+    widths = [10, 32, 64, 18, 22, 22, 22]
+
+    pdf.set_font("Helvetica", "B", 7.5)
+    for h, w in zip(headers, widths):
+        pdf.cell(w, 6, h, border=1)
+    pdf.ln()
+
+    pl_rows = [
+        ["1", "PCR-M-TEE-NVY-L", "Men's 100% Combed Cotton Crewneck Tee (Knitted)", "2000", "40", "380.00", "420.00"],
+        ["2", "PCR-W-POLO-WHT-M", "Women's Pique Polo Shirt", "2050", "30", "410.00", "450.00"],
+        ["3", "PCR-H-HOOD-GRY-XL", "Heavyweight Fleece Pullover Hoodie", "1000", "38", "580.00", "620.00"],
+        ["TOTAL", "", "All Lines", "5050", "108", "1370.00", "1490.00"],
+    ]
+
+    pdf.set_font("Helvetica", "", 7)
+    for r in pl_rows:
+        for val, w in zip(r, widths):
+            pdf.cell(w, 6, val, border=1)
+        pdf.ln()
+
+    pdf.ln(4)
+    pdf.set_font("Helvetica", "", 8.5)
+    pdf.cell(0, 5, "Shipping Marks: PCR / LAX / C/NO. 1-108 | Country of Origin: Made in India", new_x="LMARGIN", new_y="NEXT")
+    pdf.output(str(filename))
+    print(f"[OK] Created {filename}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Generate Shreeji v2 revised sample PDFs")
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_OUT_DIR,
+        help=f"Output directory (default: {DEFAULT_OUT_DIR})",
+    )
+    args = parser.parse_args()
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    create_tally_invoice_v2_pdf(args.out_dir / "test_tally_inv_v2.pdf")
+    create_packing_list_v2_pdf(args.out_dir / "test_pl_v2.pdf")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

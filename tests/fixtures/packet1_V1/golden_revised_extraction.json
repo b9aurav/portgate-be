@@ -1,0 +1,116 @@
+{
+  "metadata": {
+    "po_number": "PO-DPI-2026-7740",
+    "buyer_po_ref": "PO-DPI-2026-7740",
+    "po_date": "2026-10-28",
+    "po_amendment_ref": "CCA-01",
+    "po_amendments": [
+      {
+        "amendment_ref": "CCA-01",
+        "approval_date": "2026-11-02",
+        "line_no": 1,
+        "approved_quantity": 10000,
+        "approved_unit_price": 12.75,
+        "approved_line_value": 127500.0,
+        "notes": "CCA-01 approves a +2.0% unit-price variance and does not authorize any quantity increase."
+      }
+    ],
+    "no_overshipment_allowed": true,
+    "no_overshipment_statement": "No over-shipment permitted beyond the PO-authorized quantity of 10,000 PCS.",
+    "po_pcs_per_carton": 50,
+    "po_cartons_per_pallet": 10,
+    "po_ispm15_required": true,
+    "required_documents": [
+      "commercial invoice",
+      "packing list",
+      "certificate of origin",
+      "bill of lading"
+    ],
+    "invoice_no": "RPAF/EXP/26-27/118",
+    "invoice_date": "2026-11-04",
+    "packing_list_no": "RPAF/PL/26-27/118",
+    "shipment_ref": "RPAF-MUN-NYNJ-261108",
+    "total_cartons_declared": 200,
+    "total_net_weight_declared_kg": 18500.0,
+    "total_gross_weight_declared_kg": 19100.0,
+    "invoice_total_declared_usd": 127500.0,
+    "freight_insurance_statement": null,
+    "legacy_description_note": null,
+    "total_cartons": 200,
+    "pl_pallet_count": 20,
+    "pl_ispm15_stated": true,
+    "pl_carton_allocations": [
+      {
+        "carton_range": "001-200",
+        "cartons": 200,
+        "pcs_per_carton": 50,
+        "total_pcs": 10000
+      }
+    ],
+    "pl_total_net_weight_kg": 18500.0,
+    "pl_total_gross_weight_kg": 19100.0,
+    "exporter_name": "Rajkot Precision Auto Forgings",
+    "exporter_street": "42/3, Shapar-Veraval Industrial Estate",
+    "exporter_city": "Rajkot",
+    "exporter_state": "Gujarat",
+    "exporter_postal": "360024",
+    "exporter_country_iso": "IN",
+    "exporter_gstin": "24AAZCR0000A1Z5",
+    "exporter_iec": "AAZCR0000A",
+    "exporter_lut_arn": "AD240426000018Z",
+    "export_tax_route": "LUT_BOND",
+    "importer_name": "Detroit Powertrain Imports LLC",
+    "importer_city_state": "Detroit, MI",
+    "port_of_loading": "Mundra Port, Gujarat, India",
+    "port_of_discharge": "Port of New York / New Jersey, USA",
+    "pl_port_of_discharge": "New York / New Jersey, USA",
+    "incoterm": "FOB Mundra Port, India",
+    "currency": "USD",
+    "po_incoterm": "FOB Mundra Port, India",
+    "po_currency": "USD",
+    "evidence_snippets": []
+  },
+  "po_lines": [
+    {
+      "line_no": 1,
+      "sku": "RPAF-OFY-2207",
+      "part_number": "RPAF-OFY-2207",
+      "drawing_number": "DPI-TRN-2207 Rev C",
+      "desc": "Precision-forged alloy-steel transmission output yokes, machined, drilled and heat-treated; dedicated for motor-vehicle powertrain assemblies; unassembled; part no. RPAF-OFY-2207; drawing DPI-TRN-2207 Rev C; material SAE 4140 alloy steel.",
+      "hts": "870899",
+      "qty": 10000,
+      "prior": 0,
+      "open": 10000,
+      "price": 12.5,
+      "line_value": 125000.0
+    }
+  ],
+  "inv_lines": [
+    {
+      "line_no": 1,
+      "part_number": "RPAF-OFY-2207",
+      "drawing_number": "DPI-TRN-2207 Rev C",
+      "desc": "Precision-forged alloy-steel transmission output yokes, machined, drilled and heat-treated; dedicated for motor-vehicle powertrain assemblies; unassembled; part no. RPAF-OFY-2207; drawing DPI-TRN-2207 Rev C; material SAE 4140 alloy steel.",
+      "hsn": "870899",
+      "qty": 10000,
+      "rate": 12.75,
+      "line_total": 127500.0,
+      "net_wt_kg": 18500.0,
+      "gross_wt_kg": 19100.0,
+      "ctns": 200
+    }
+  ],
+  "pl_lines": [
+    {
+      "line_no": 1,
+      "part_number": "RPAF-OFY-2207",
+      "drawing_number": "DPI-TRN-2207 Rev C",
+      "desc": "Precision-forged alloy-steel transmission output yokes, machined, drilled and heat-treated; dedicated for motor-vehicle powertrain assemblies; unassembled; part no. RPAF-OFY-2207; drawing DPI-TRN-2207 Rev C; material SAE 4140 alloy steel.",
+      "qty": 10000,
+      "ctns": 200,
+      "pcs_per_carton": 50,
+      "net_wt_kg": 18500.0,
+      "gross_wt_kg": 19100.0
+    }
+  ]
+}

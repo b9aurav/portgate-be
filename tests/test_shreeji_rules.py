@@ -30,7 +30,7 @@ def test_shreeji_golden_exact_counts_and_findings():
     Shreeji Textiles (PO-PCR-45012, SHP-2026-8841) golden extraction produces:
     - 3 deterministic conflicts (DISC-CARTONS, DISC-WEIGHT-INV, DISC-WEIGHT-XDOC)
     - 2 commercial variances (DISC-PRICE-2, DISC-VALUE-2)
-    - 2 advisories (DISC-HS-1, DISC-PL-NOQTY)
+    - 3 advisories (DISC-HS-1, DISC-PL-NOQTY, DISC-PARTNO-MISSING)
     - 0 quantity findings on Line 2 (+2.5% of open balance 2,000 within ±5% PO tolerance)
     - 0 LUT/Incoterm/port findings
     """
@@ -45,8 +45,8 @@ def test_shreeji_golden_exact_counts_and_findings():
     assert audit.summary.status == "ACTION_REQUIRED"
     assert audit.summary.deterministic_conflicts == 3
     assert audit.summary.commercial_variances == 2
-    assert audit.summary.compliance_advisories == 2
-    assert audit.summary.total_findings == 7
+    assert audit.summary.compliance_advisories == 3
+    assert audit.summary.total_findings == 8
 
     ids = {d.id for d in audit.discrepancies}
     assert ids == {
@@ -57,6 +57,7 @@ def test_shreeji_golden_exact_counts_and_findings():
         "DISC-VALUE-2",
         "DISC-HS-1",
         "DISC-PL-NOQTY",
+        "DISC-PARTNO-MISSING",
     }
     assert not any(fid.startswith("DISC-QTY") for fid in ids)
     assert "DISC-LUT-ARN" not in ids

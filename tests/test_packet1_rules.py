@@ -206,7 +206,7 @@ def test_po_without_amendments_preserves_base_values():
     assert packet.buyer_po.line_items[0].amendment_ref is None
 
 
-def test_required_docs_strips_catchall_and_fallback_evidence_populated():
+def test_required_docs_strips_catchall_and_omitted_evidence_stays_empty():
     extracted = _load_packet1_extracted()
     extracted.metadata.required_documents = [
         "commercial invoice",
@@ -216,16 +216,18 @@ def test_required_docs_strips_catchall_and_fallback_evidence_populated():
         "any export / import data required by applicable authorities",
     ]
     extracted.metadata.evidence_snippets = []  # Simulate LLM omitting evidence_snippets
+    extracted.po_lines[0].source_text = None
+    extracted.inv_lines[0].source_text = None
+    extracted.inv_lines[0].weight_source_text = None
+    extracted.pl_lines[0].source_text = None
     packet = extracted_to_shipment_packet(extracted)
     audit = run_deterministic_audit(packet, session_token="shp_fallback_ev")
 
     rd = next(d for d in audit.discrepancies if d.id == "DISC-REQUIRED-DOCS")
     assert "applicable authorities" not in rd.description.lower()
     assert "bill of lading (typically issued after loading)" in rd.description
-    assert all(
-        any(len(d.evidence) > 0 for d in [item])
-        for item in audit.discrepancies
-    )
+    assert all(len(item.evidence) == 0 for item in audit.discrepancies)
+    assert all(bool(item.portgate_summary) for item in audit.discrepancies)
 
 
 def test_d1_workspace_isolation_blocks_unauthenticated_and_cross_workspace(client: TestClient):

@@ -76,10 +76,28 @@
     "po_currency": "USD",
     "evidence_snippets": [
       {
-        "field": "metadata.po_amendments",
-        "snippet": "CCA-01 approved 2026-11-02: 10,000 PCS @ USD 12.75 = USD 127,500.00 (+2.0%)",
+        "field": "po_lines[0].row",
+        "snippet": "001 RPAF-OFY-2207 DPI-TRN-2207 Rev C Precision-forged alloy-steel transmission output yokes",
         "page": 1,
-        "doc": "po"
+        "doc": "po",
+        "line": 1,
+        "line_label": "PO Line 1 (RPAF-OFY-2207)"
+      },
+      {
+        "field": "po_lines[0].row_price",
+        "snippet": "material SAE 4140 alloy steel. 10,000 PCS USD 12.50 USD 125,000.00",
+        "page": 1,
+        "doc": "po",
+        "line": 1,
+        "line_label": "PO Line 1 Qty & Price"
+      },
+      {
+        "field": "metadata.po_amendments",
+        "snippet": "CCA-01 10,000 PCS USD 12.75 USD 127,500.00 0 PCS (0.0%); +USD 0.25 (+2.0%) 2026-11-02",
+        "page": 1,
+        "doc": "po",
+        "line": 1,
+        "line_label": "PO Amendment CCA-01"
       },
       {
         "field": "metadata.no_overshipment_allowed",
@@ -88,20 +106,40 @@
         "doc": "po"
       },
       {
+        "field": "metadata.po_incoterm",
+        "snippet": "Incoterm FOB Mundra Port, India (Incoterms 2020).",
+        "page": 1,
+        "doc": "po"
+      },
+      {
+        "field": "metadata.po_pcs_per_carton",
+        "snippet": "50 pieces per carton; 10 cartons per heat-treated wood pallet; ISPM 15 mark required.",
+        "page": 1,
+        "doc": "po"
+      },
+      {
         "field": "metadata.po_amendment_ref",
-        "snippet": "Buyer PO PO-DPI-2026-7740 | PO amendment Not stated",
+        "snippet": "Buyer PO PO-DPI-2026-7740 PO amendment Not stated",
         "page": 1,
         "doc": "inv"
       },
       {
-        "field": "inv_lines[0].rate",
-        "snippet": "001 RPAF-OFY-2207 Auto Parts 732619 11,400 PCS USD 13.25 / PCS USD 151,050.00",
+        "field": "inv_lines[0].row",
+        "snippet": "001 RPAF-OFY-2207 DPI-TRN-2207 Rev C Auto Parts 732619 11,400 PCS USD 13.25 / PCS USD 151,050.00",
+        "page": 1,
+        "doc": "inv",
+        "line": 1,
+        "line_label": "Inv Line 1 (RPAF-OFY-2207)"
+      },
+      {
+        "field": "inv.cartons_total_row",
+        "snippet": "Package count 200 CTNS",
         "page": 1,
         "doc": "inv"
       },
       {
-        "field": "inv_lines[0].desc",
-        "snippet": "Carrier / ACE cargo description Auto Parts",
+        "field": "metadata.exporter_gstin",
+        "snippet": "GSTIN: 24AAZCR0000A1Z5 (synthetic test ID) IEC: AAZCR0000A (synthetic test ID)",
         "page": 1,
         "doc": "inv"
       },
@@ -118,16 +156,22 @@
         "doc": "inv"
       },
       {
-        "field": "metadata.total_cartons_declared",
-        "snippet": "200 CTNS declared on invoice vs Packing List 204 CARTONS",
+        "field": "pl.cartons_total_row",
+        "snippet": "Export cartons 204 CARTONS (PL total) 17 heat-treated wood pallets 21,090.00 KG 20,500.00 KG 11,400 PCS",
         "page": 1,
         "doc": "pl"
       },
       {
-        "field": "metadata.weights",
+        "field": "inv.weights_total_row",
         "snippet": "Declared net weight 21,090.00 KG Declared gross weight 20,500.00 KG",
         "page": 1,
         "doc": "inv"
+      },
+      {
+        "field": "pl.weights_total_row",
+        "snippet": "Export cartons 204 CARTONS (PL total) 17 heat-treated wood pallets 21,090.00 KG 20,500.00 KG 11,400 PCS",
+        "page": 1,
+        "doc": "pl"
       },
       {
         "field": "metadata.pl_carton_allocations",
@@ -161,7 +205,9 @@
       "prior": 0,
       "open": 10000,
       "price": 12.5,
-      "line_value": 125000.0
+      "line_value": 125000.0,
+      "source_page": 1,
+      "source_text": "001 RPAF-OFY-2207 DPI-TRN-2207 Rev C Precision-forged alloy-steel transmission output yokes, machined, drilled and heat-treated; dedicated for motor-vehicle powertrain assemblies; unassembled; part no. RPAF-OFY-2207; drawing DPI-TRN-2207 Rev C; material SAE 4140 alloy steel. 10,000 PCS USD 12.50 USD 125,000.00"
     }
   ],
   "inv_lines": [
@@ -176,7 +222,10 @@
       "line_total": 151050.0,
       "net_wt_kg": 21090.0,
       "gross_wt_kg": 20500.0,
-      "ctns": 200
+      "ctns": 200,
+      "source_page": 1,
+      "source_text": "001 RPAF-OFY-2207 DPI-TRN-2207 Rev C Auto Parts 732619 11,400 PCS USD 13.25 / PCS USD 151,050.00",
+      "weight_source_text": "Declared net weight 21,090.00 KG Declared gross weight 20,500.00 KG"
     }
   ],
   "pl_lines": [
@@ -189,7 +238,9 @@
       "ctns": 204,
       "pcs_per_carton": null,
       "net_wt_kg": 21090.0,
-      "gross_wt_kg": 20500.0
+      "gross_wt_kg": 20500.0,
+      "source_page": 1,
+      "source_text": "Export cartons 204 CARTONS (PL total) 17 heat-treated wood pallets 21,090.00 KG 20,500.00 KG 11,400 PCS"
     }
   ]
 }

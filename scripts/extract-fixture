@@ -25,14 +25,25 @@ from app.services.extractor import extract_shipment_packet
 
 FIXTURES = {
     "shreeji_v1": {
+        "dir": "shreeji_v1",
         "po": "test_po.pdf",
         "inv": "test_tally_inv.pdf",
         "pl": "test_pl.pdf",
+        "golden": "golden_extraction.json",
+    },
+    "shreeji_v2": {
+        "dir": "shreeji_v1",
+        "po": "test_po.pdf",
+        "inv": "test_tally_inv_v2.pdf",
+        "pl": "test_pl_v2.pdf",
+        "golden": "golden_revised_extraction.json",
     },
     "packet1_V1": {
+        "dir": "packet1_V1",
         "po": "01_Packet1_v1_Authoritative_Buyer_PO.pdf",
         "inv": "02_Packet1_v1_Defective_Commercial_Invoice.pdf",
         "pl": "03_Packet1_v1_Defective_Packing_List.pdf",
+        "golden": "golden_extraction.json",
     },
 }
 
@@ -43,7 +54,7 @@ def main() -> int:
         "--fixture",
         choices=sorted(FIXTURES.keys()),
         default="shreeji_v1",
-        help="Fixture folder under tests/fixtures/ to test (default: shreeji_v1)",
+        help="Fixture set to test (default: shreeji_v1)",
     )
     args = parser.parse_args()
 
@@ -51,13 +62,13 @@ def main() -> int:
         print("Error: GOOGLE_API_KEY environment variable is required to run live extraction.", file=sys.stderr)
         return 1
 
-    fixture_dir = ROOT / "tests" / "fixtures" / args.fixture
     spec = FIXTURES[args.fixture]
+    fixture_dir = ROOT / "tests" / "fixtures" / spec["dir"]
     po_bytes = (fixture_dir / spec["po"]).read_bytes()
     inv_bytes = (fixture_dir / spec["inv"]).read_bytes()
     pl_bytes = (fixture_dir / spec["pl"]).read_bytes()
 
-    golden_raw = json.loads((fixture_dir / "golden_extraction.json").read_text(encoding="utf-8"))
+    golden_raw = json.loads((fixture_dir / spec["golden"]).read_text(encoding="utf-8"))
     golden = ExtractedShipmentPacket.model_validate(golden_raw)
 
     extracted = extract_shipment_packet(po_bytes, inv_bytes, pl_bytes)
