@@ -150,7 +150,7 @@ def calculate_extraction_confidence(packet: ShipmentPacket) -> tuple[float, list
             deductions += 1.0
 
         # PO Reference mismatch penalty
-        inv_po = (inv.buyer_po_ref or inv.po_number or "").strip().upper()
+        inv_po = (inv.buyer_po_ref or getattr(inv, "po_number", None) or "").strip().upper()
         locked_po = (po.po_number or "").strip().upper()
         if inv_po and locked_po and inv_po != locked_po:
             low_confidence_fields.append("commercial_invoice.buyer_po_ref (mismatched PO)")
