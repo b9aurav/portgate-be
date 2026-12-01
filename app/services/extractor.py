@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app import config
+from app.services.security import sanitize_display_portgate_id
 from app.schemas.domain import (
     BuyerPO,
     CartonAllocationGroup,
@@ -694,7 +695,12 @@ def extracted_to_shipment_packet(
         or (inv_doc_ship_ref or "")
         or (pl_doc_ship_ref or "")
     ).strip() or None
-    assigned_pg_id = (portgate_id or shipment_id or "").strip() or None
+    assigned_pg_id = sanitize_display_portgate_id(
+        portgate_id,
+        shipment_id,
+        doc_ship_ref,
+        fallback_seed=f"{meta.po_number or 'PO'}:{meta.invoice_no or 'INV'}",
+    )
 
     return ShipmentPacket(
         shipment_id=doc_ship_ref or assigned_pg_id or "",
@@ -744,10 +750,15 @@ def build_mock_revised_packet(packet: ShipmentPacket) -> ShipmentPacket:
         )
     revised_extracted = _load_shreeji_fixture("golden_revised_extraction.json")
     tol = packet.buyer_po.quantity_tolerance_pct if packet.buyer_po else 5.0
+    preserved_pg_id = sanitize_display_portgate_id(
+        getattr(packet, "portgate_id", None),
+        getattr(packet, "shipment_id", None),
+        getattr(packet, "document_shipment_ref", None),
+    )
     revised_pkt = extracted_to_shipment_packet(
         revised_extracted,
         tolerance_pct=tol,
-        portgate_id=getattr(packet, "portgate_id", None) or getattr(packet, "shipment_id", None),
+        portgate_id=preserved_pg_id,
         is_demo_fixture=True,
     )
     if getattr(packet, "confirmed_line_matches", None):

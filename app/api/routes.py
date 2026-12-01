@@ -32,7 +32,7 @@ from app.services.extractor import (
 )
 from app.services.linter import run_deterministic_lint
 from app.services.rate_limiter import rate_limiter, verify_turnstile_token
-from app.services.security import extract_client_ip
+from app.services.security import extract_client_ip, sanitize_display_portgate_id
 from app.services.serializer import build_audit_response
 from app.services.session_store import session_store
 
@@ -640,6 +640,18 @@ async def audit(
 # ---------------------------------------------------------------------------
 # 2. GET /api/links/{token} (Public, Zero-Auth Session Fetch)
 # ---------------------------------------------------------------------------
+def _resolve_existing_portgate_id(existing_audit: AuditResponse, fallback_seed: str) -> str:
+    """Preserves a non-token display PortGate ID across simulated and real revisions."""
+    old_meta_pg = existing_audit.metadata.get("portgate_id") if isinstance(existing_audit.metadata, dict) else None
+    return sanitize_display_portgate_id(
+        getattr(existing_audit, "portgate_id", None),
+        getattr(existing_audit.packet, "portgate_id", None),
+        old_meta_pg if isinstance(old_meta_pg, str) else None,
+        getattr(existing_audit, "shipment_ref", None),
+        fallback_seed=fallback_seed,
+    )
+
+
 def _check_supplier_magic_link_active(session: Optional[AuditResponse]) -> AuditResponse:
     """
     Uniform guardrail: when magic link is missing, expired, or revoked,
@@ -773,6 +785,7 @@ async def re_audit(
             )
         logger.info("Sample/simulated revision triggered for demo session %s: applying golden revised packet", session_key)
         updated_packet = build_mock_revised_packet(existing_audit.packet)
+        updated_packet.portgate_id = _resolve_existing_portgate_id(existing_audit, session_key)
     else:
         if not config.is_demo_uploads_enabled():
             raise HTTPException(
@@ -804,7 +817,7 @@ async def re_audit(
             updated_packet = extracted_to_shipment_packet(
                 extracted,
                 tolerance_pct=tolerance_pct,
-                portgate_id=getattr(existing_audit.packet, "portgate_id", None) or existing_audit.packet.shipment_id,
+                portgate_id=_resolve_existing_portgate_id(existing_audit, session_key),
                 is_demo_fixture=bool(getattr(existing_audit.packet, "is_demo_fixture", False)),
             )
             # Guarantee locked buyer PO is strictly retained and un-replaced document sections stay intact
@@ -904,6 +917,7 @@ async def simulate_revision(token: str) -> AuditResponse:
         )
 
     updated_packet = build_mock_revised_packet(existing_audit.packet)
+    updated_packet.portgate_id = _resolve_existing_portgate_id(existing_audit, session_key)
     findings, passed_checks = run_deterministic_lint(updated_packet)
     new_audit = build_audit_response(
         packet=updated_packet,

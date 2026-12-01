@@ -747,6 +747,8 @@ def build_audit_response(
         city=exp_city,
     )
 
+    from app.services.security import sanitize_display_portgate_id
+
     doc_shipment_ref = (
         getattr(packet, "document_shipment_ref", None)
         or (getattr(po, "shipment_ref", None) if po else None)
@@ -754,7 +756,12 @@ def build_audit_response(
         or getattr(pl, "shipment_ref", None)
         or ""
     )
-    portgate_id_val = getattr(packet, "portgate_id", None) or session_token or packet.shipment_id
+    portgate_id_val = sanitize_display_portgate_id(
+        getattr(packet, "portgate_id", None),
+        getattr(packet, "shipment_id", None),
+        doc_shipment_ref,
+        fallback_seed=session_token,
+    )
     is_demo_val = bool(getattr(packet, "is_demo_fixture", False))
 
     metadata_ui: Dict[str, Any] = {

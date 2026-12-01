@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional
 from app import config
 from app.schemas.api import AuditResponse, ConfirmMatchRequest, PatchResolutionRequest, ShipmentListItem
 from app.schemas.domain import ConfirmedLineMatch
+from app.services.security import is_session_or_capability_token, sanitize_display_portgate_id
 
 logger = logging.getLogger("portgate.sessions")
 
@@ -122,10 +123,29 @@ def _is_session_expired(updated_at_str: Optional[str], retention_hours: int) -> 
 
 
 def _sanitize_public_session(session: AuditResponse, include_supplier_token: Optional[str] = None) -> AuditResponse:
-    """Returns a deep copy with internal token hash stripped and optional ephemeral supplier_token attached."""
+    """Returns a deep copy with internal token hash stripped, display ID sanitized, and optional ephemeral supplier_token attached."""
     clean = session.model_copy(deep=True)
     clean.supplier_token_hash = None
     clean.supplier_token = include_supplier_token
+    meta_pg = clean.metadata.get("portgate_id") if isinstance(clean.metadata, dict) else None
+    pkt = getattr(clean, "packet", None)
+    safe_pg_id = sanitize_display_portgate_id(
+        getattr(clean, "portgate_id", None),
+        getattr(pkt, "portgate_id", None) if pkt else None,
+        meta_pg if isinstance(meta_pg, str) else None,
+        getattr(clean, "shipment_ref", None),
+        getattr(pkt, "shipment_id", None) if pkt else None,
+        fallback_seed=clean.session_token,
+    )
+    clean.portgate_id = safe_pg_id
+    if isinstance(clean.metadata, dict):
+        clean.metadata["portgate_id"] = safe_pg_id
+    if pkt is not None:
+        pkt.portgate_id = safe_pg_id
+        if is_session_or_capability_token(getattr(pkt, "shipment_id", None)):
+            pkt.shipment_id = safe_pg_id
+    if is_session_or_capability_token(getattr(clean, "shipment_ref", None)):
+        clean.shipment_ref = safe_pg_id
     return clean
 
 
@@ -348,11 +368,12 @@ class SessionStore:
 
                 seed_hash = hashlib.sha256(f"{owner_id}:canonical_seed".encode()).hexdigest()[:16]
                 fresh_token = f"shp_{seed_hash}"
+                display_portgate_id = sanitize_display_portgate_id(fallback_seed=f"{owner_id}:canonical_seed")
                 raw_supplier_token = f"sup_{secrets.token_urlsafe(32)}"
                 now_iso = datetime.now(timezone.utc).isoformat()
                 packet = extracted_to_shipment_packet(
                     build_mock_packet(),
-                    portgate_id=fresh_token,
+                    portgate_id=display_portgate_id,
                     is_demo_fixture=True,
                 )
                 seed_audit = run_deterministic_audit(
@@ -630,7 +651,12 @@ class SessionStore:
             s.discrepancies, getattr(s, "low_confidence_fields", None)
         )
 
-        shipment_id = packet.shipment_id if packet else (s.shipment_ref or "SHP-UNKNOWN")
+        shipment_id = sanitize_display_portgate_id(
+            packet.shipment_id if packet else None,
+            s.shipment_ref,
+            s.portgate_id,
+            fallback_seed=token,
+        )
         corridor = (
             packet.corridor
             if packet and packet.corridor
@@ -867,7 +893,7 @@ class SessionStore:
         new_audit.updated_at = datetime.now(timezone.utc).isoformat()
         new_audit.supplier_token = None
 
-        # Preserve security metadata from previous revision
+        # Preserve security metadata & stable non-token PortGate display ID from previous revision
         if old_audit:
             if getattr(old_audit, "link_expires_at", None):
                 new_audit.link_expires_at = old_audit.link_expires_at
@@ -875,6 +901,24 @@ class SessionStore:
                 new_audit.link_revoked = old_audit.link_revoked
             if getattr(old_audit, "supplier_token_hash", None):
                 new_audit.supplier_token_hash = old_audit.supplier_token_hash
+
+            old_meta_pg = old_audit.metadata.get("portgate_id") if isinstance(old_audit.metadata, dict) else None
+            old_pkt = getattr(old_audit, "packet", None)
+            new_meta_pg = new_audit.metadata.get("portgate_id") if isinstance(new_audit.metadata, dict) else None
+            preserved_pg = sanitize_display_portgate_id(
+                getattr(old_audit, "portgate_id", None),
+                getattr(old_pkt, "portgate_id", None) if old_pkt else None,
+                old_meta_pg if isinstance(old_meta_pg, str) else None,
+                getattr(new_audit, "portgate_id", None),
+                getattr(new_audit.packet, "portgate_id", None) if new_audit.packet else None,
+                new_meta_pg if isinstance(new_meta_pg, str) else None,
+                fallback_seed=token,
+            )
+            new_audit.portgate_id = preserved_pg
+            if isinstance(new_audit.metadata, dict):
+                new_audit.metadata["portgate_id"] = preserved_pg
+            if new_audit.packet is not None:
+                new_audit.packet.portgate_id = preserved_pg
 
         # Identity guardrail: if the revised document references a different PO or supplier,
         # it is an invalid document upload for this session. Do NOT auto-resolve prior conflicts.

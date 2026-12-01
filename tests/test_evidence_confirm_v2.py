@@ -274,3 +274,56 @@ def test_part_c_packet1_v1_to_v2_reaches_verified_clean(client: TestClient):
     assert res.revision_number == 2
     assert res.summary.unresolved_count == 0
     assert res.summary.status == "VERIFIED_CLEAN"
+
+
+def test_portgate_id_never_leaks_session_or_supplier_token(client: TestClient):
+    """
+    Seeded workspaces and simulated revisions must keep a human display PortGate ID
+    (never exposing the raw shp_/sup_ link token in portgate_id or metadata).
+    """
+    owner = "sandbox_pgid_noleak"
+    session_store.ensure_workspace_seeded(owner)
+    listed = client.get("/api/shipments", headers={"X-Workspace-Id": owner})
+    assert listed.status_code == 200
+    seed_tok = listed.json()[0]["session_token"]
+
+    fetched_v1 = client.get(f"/api/shipments/{seed_tok}", headers={"X-Workspace-Id": owner}).json()
+    assert not fetched_v1["portgate_id"].startswith("shp_")
+    assert not fetched_v1["metadata"]["portgate_id"].startswith("shp_")
+    assert fetched_v1["portgate_id"].startswith("SHP-2026-")
+
+    # Create mock demo session with explicit display ID SHP-2026-2020 and run simulated revision
+    extracted = build_mock_packet()
+    pkt = extracted_to_shipment_packet(extracted, portgate_id="SHP-2026-2020", is_demo_fixture=True)
+    audit = run_deterministic_audit(pkt, revision_number=1)
+    stored = session_store.create_or_replace_session(audit, owner_id=f"{owner}_sim")
+    assert stored.portgate_id == "SHP-2026-2020"
+
+    sim_res = client.post(f"/api/links/{stored.supplier_token}/simulate-revision")
+    assert sim_res.status_code == 200
+    sim_data = sim_res.json()
+    assert sim_data["portgate_id"] == "SHP-2026-2020"
+    assert sim_data["metadata"]["portgate_id"] == "SHP-2026-2020"
+    assert sim_data["packet"]["portgate_id"] == "SHP-2026-2020"
+    assert not sim_data["portgate_id"].startswith("shp_")
+
+    # Verify buyer and supplier fetches keep SHP-2026-2020 without leaking shp_/sup_
+    buyer_after = client.get(
+        f"/api/shipments/{stored.session_token}",
+        headers={"X-Workspace-Id": f"{owner}_sim"},
+    ).json()
+    supplier_after = client.get(f"/api/links/{stored.supplier_token}").json()
+    assert buyer_after["portgate_id"] == "SHP-2026-2020"
+    assert supplier_after["portgate_id"] == "SHP-2026-2020"
+
+    # Even if a legacy record stored shp_... as packet.portgate_id, sanitization strips it
+    raw_stored = session_store._get_raw_session_internal(stored.session_token)
+    assert raw_stored is not None
+    raw_stored.portgate_id = stored.session_token
+    raw_stored.metadata["portgate_id"] = stored.session_token
+    if raw_stored.packet is not None:
+        raw_stored.packet.portgate_id = stored.session_token
+    cleaned = session_store.get_session(stored.session_token)
+    assert cleaned is not None
+    assert not cleaned.portgate_id.startswith("shp_")
+    assert not str(cleaned.metadata.get("portgate_id", "")).startswith("shp_")

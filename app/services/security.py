@@ -4,8 +4,10 @@ app/services/security.py — Request IP extraction, token redaction, and logging
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
+from typing import Optional
 from fastapi import Request
 
 from app import config
@@ -13,6 +15,36 @@ from app import config
 # Matches tokens in /links/<tok>, /upload/<tok>, /shipments/<tok> or standalone shp_/sup_ tokens
 _PATH_TOKEN_RE = re.compile(r"(/+(?:links|upload|shipments)/+)([^/?\s#]+)", re.IGNORECASE)
 _BEARER_TOKEN_RE = re.compile(r"\b(sup_|shp_)([A-Za-z0-9_\-]{5,})\b")
+_OPAQUE_TOKEN_EXACT_RE = re.compile(r"^(?:shp_|sup_)[A-Za-z0-9_\-]{5,}$")
+
+
+def is_session_or_capability_token(value: Optional[str]) -> bool:
+    """Returns True when value matches an internal session or capability token (shp_... / sup_...)."""
+    s = (value or "").strip()
+    if not s:
+        return False
+    return bool(_OPAQUE_TOKEN_EXACT_RE.match(s))
+
+
+def sanitize_display_portgate_id(
+    *candidates: Optional[str],
+    fallback_seed: Optional[str] = None,
+) -> str:
+    """
+    Returns the first non-empty candidate that is NOT a raw session/capability token.
+    Falls back to a deterministic display ID ('SHP-2026-XXXX') via SHA-256 of fallback_seed
+    or 'SHP-2026-8841' if no seed is supplied.
+    """
+    for cand in candidates:
+        s = (cand or "").strip()
+        if s and not is_session_or_capability_token(s):
+            return s
+    seed = (fallback_seed or "").strip()
+    if seed:
+        digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+        num = (int(digest[:8], 16) % 9000) + 1000
+        return f"SHP-2026-{num}"
+    return "SHP-2026-8841"
 
 
 def redact_token(token: str) -> str:
