@@ -65,11 +65,15 @@ When a Buyer PO carries approved amendments (`po.amendments`), the latest approv
 | `RULE-C07-REQUIRED-DOCS-CHECKLIST` | `DISC-REQUIRED-DOCS` | `COMPLIANCE_ADVISORY` | `ADVISORY` | `REQUIRED_DOCS_MISSING_SEVERITY` | Compares `po.required_documents` against `packet.present_documents` (e.g., flags missing `certificate of origin` or `bill of lading`). |
 | `RULE-C08-COPIED-PRIOR-DESCRIPTION` | `DISC-COPIED-DESC` | `COMPLIANCE_ADVISORY` | `ADVISORY` (off by default) | `COPIED_PRIOR_DESC_RULE_ENABLED` (`false`), `COPIED_PRIOR_DESC_SEVERITY` | When enabled (`true`), fires if extracted `legacy_description_note` indicates cargo description was copied from a prior filing. |
 | `RULE-C09-PL-NO-LINE-QTY` | `DISC-PL-NOQTY` | `COMPLIANCE_ADVISORY` | `ADVISORY` | `PL_NO_QTY_SEVERITY` | Fires when Packing List lines declare carton counts without per-line piece quantities (`total_quantity`, `pcs_per_carton`, or `carton_allocations`). Notes piece counts cannot be cross-checked from PL lines alone. |
+| `RULE-C10-PARTNO-MISSING` | `DISC-PARTNO-MISSING` | `COMPLIANCE_ADVISORY` | `ADVISORY` | `PARTNO_MISSING_SEVERITY` | Fires when PO lines carry buyer part numbers (`part_number`) that matched Invoice lines omit. Non-blocking advisory and surfaced on the supplier revision portal as a request to include buyer part numbers. |
 
 ---
 
 ## Extraction Confidence & Review Fields Gate
 
 - Fields flagged during extraction (`low_confidence_fields` / `review_fields`) prevent `"Docs Reconciled"` (`VERIFIED_CLEAN`) status even if deterministic conflicts are resolved (`status = "ACTION_REQUIRED"`).
+- Fuzzy or description-matched line items emit a human-readable review gate item (`Needs your confirmation: invoice line N looks like PO line <SKU> ...`). The buyer can confirm the match or select a different PO line via `POST /api/shipments/{token}/confirm-match`, which stores `confirmed_line_matches` on the packet, logs `CONFIRM_MATCH`, and re-runs deterministic rules.
 - Any finding referencing a flagged field is tagged with `unverified_data = True`, `unverified_fields`, and the `"[Based on unverified extracted data] "` prefix.
+- Source evidence excerpts are verified against `pypdfium2` text layers of uploaded PDFs (`verify_packet_evidence_against_pdfs`); unverified or synthetic excerpts are discarded and scanned PDFs record `scanned_documents` with no fabricated quotes. PortGate explanatory text is stored separately in `portgate_summary`.
 - Simulated supplier revision (`POST /api/links/{token}/simulate-revision` or `mock=True` on `/re-audit`) is strictly gated to `is_demo_fixture = True` packets (`400 Bad Request` for live uploaded packets).
+- Shreeji v1 golden packet yields `3` hard conflicts (`DISC-HS-2`, `DISC-WEIGHT-INV`, `DISC-WEIGHT-XDOC`), `2` commercial variances (`DISC-PRICE-2`, `DISC-CARTONS`), and `3` advisories (`DISC-HS-1`, `DISC-PL-NOQTY`, `DISC-PARTNO-MISSING`). Shreeji v2 golden packet yields `0` findings (`VERIFIED_CLEAN`).

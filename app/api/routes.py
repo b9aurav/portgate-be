@@ -21,12 +21,14 @@ from typing import Annotated, Optional
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile, status
 
 from app import config
-from app.schemas.api import AuditResponse, PatchResolutionRequest, ShipmentListItem
+from app.schemas.api import AuditResponse, ConfirmMatchRequest, PatchResolutionRequest, ShipmentListItem
 from app.services.extractor import (
     build_mock_packet,
     build_mock_revised_packet,
+    extract_mock_packet_from_pdfs,
     extract_shipment_packet,
     extracted_to_shipment_packet,
+    verify_packet_evidence_against_pdfs,
 )
 from app.services.linter import run_deterministic_lint
 from app.services.rate_limiter import rate_limiter, verify_turnstile_token
@@ -337,6 +339,41 @@ def get_shipment(token: str, owner_id: str = Depends(get_current_owner_id)) -> A
 
 
 @router.post(
+    "/api/shipments/{token}/confirm-match",
+    response_model=AuditResponse,
+    summary="Buyer confirms line match (or chooses a PO line) and re-runs audit rules",
+)
+def confirm_line_match_route(
+    token: str,
+    req: ConfirmMatchRequest,
+    owner_id: str = Depends(get_current_owner_id),
+) -> AuditResponse:
+    try:
+        return session_store.confirm_line_match(token=token, owner_id=owner_id, req=req)
+    except KeyError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Shipment session not found.",
+        )
+    except PermissionError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Unauthorized to modify this shipment session.",
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except Exception:
+        logger.exception("Failed to confirm line match")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to confirm line match right now. Please retry shortly.",
+        )
+
+
+@router.post(
     "/api/shipments/{token}/reopen",
     response_model=AuditResponse,
     summary="Buyer reopens a cleared or locked shipment packet for supplier revision",
@@ -532,6 +569,12 @@ async def audit(
     if mock:
         logger.info("Mock mode requested: generating test packet for owner %s", owner_id)
         extracted = build_mock_packet()
+    elif config.is_mock_extraction_enabled():
+        client_ip = extract_client_ip(request)
+        await verify_turnstile_token(cf_turnstile_token, client_ip)
+        await rate_limiter.check_and_consume_extraction_quota(owner_id, client_ip)
+        logger.info("MOCK_EXTRACTION enabled: extracting deterministically from PDF text layer for owner %s", owner_id)
+        extracted = extract_mock_packet_from_pdfs(po_bytes, inv_bytes, pl_bytes)
     else:
         client_ip = extract_client_ip(request)
         await verify_turnstile_token(cf_turnstile_token, client_ip)
@@ -558,6 +601,13 @@ async def audit(
         portgate_id=dynamic_shipment_id,
         is_demo_fixture=bool(mock),
     )
+    if not mock:
+        verify_packet_evidence_against_pdfs(
+            packet,
+            po_bytes=po_bytes,
+            inv_bytes=inv_bytes,
+            pl_bytes=pl_bytes,
+        )
 
     # Run deterministic compliance engine
     findings, passed_checks = run_deterministic_lint(packet)
@@ -735,26 +785,56 @@ async def re_audit(
         await rate_limiter.check_and_consume_extraction_quota(existing_owner, client_ip)
 
         try:
-            logger.info("Re-extracting revised packet with Gemini for session %s", session_key)
-            extracted = extract_shipment_packet(
-                po_bytes=None,
-                inv_bytes=new_inv_bytes if len(new_inv_bytes) > 0 else None,
-                pl_bytes=new_pl_bytes if len(new_pl_bytes) > 0 else None,
-                locked_po=existing_audit.packet.buyer_po,
-            )
+            if config.is_mock_extraction_enabled():
+                logger.info("MOCK_EXTRACTION enabled: re-extracting revised packet from PDF text layer for session %s", session_key)
+                extracted = extract_mock_packet_from_pdfs(
+                    po_bytes=None,
+                    inv_bytes=new_inv_bytes if len(new_inv_bytes) > 0 else None,
+                    pl_bytes=new_pl_bytes if len(new_pl_bytes) > 0 else None,
+                    locked_po=existing_audit.packet.buyer_po,
+                )
+            else:
+                logger.info("Re-extracting revised packet with Gemini for session %s", session_key)
+                extracted = extract_shipment_packet(
+                    po_bytes=None,
+                    inv_bytes=new_inv_bytes if len(new_inv_bytes) > 0 else None,
+                    pl_bytes=new_pl_bytes if len(new_pl_bytes) > 0 else None,
+                    locked_po=existing_audit.packet.buyer_po,
+                )
             updated_packet = extracted_to_shipment_packet(
                 extracted,
                 tolerance_pct=tolerance_pct,
                 portgate_id=getattr(existing_audit.packet, "portgate_id", None) or existing_audit.packet.shipment_id,
                 is_demo_fixture=bool(getattr(existing_audit.packet, "is_demo_fixture", False)),
             )
-            # Guarantee locked buyer PO is strictly retained
+            # Guarantee locked buyer PO is strictly retained and un-replaced document sections stay intact
             if existing_audit.packet.buyer_po:
                 updated_packet.buyer_po = copy.deepcopy(existing_audit.packet.buyer_po)
+            kept_snippets = [
+                ev.model_copy(deep=True)
+                for ev in (getattr(existing_audit.packet, "evidence_snippets", None) or [])
+                if ev.doc == "po"
+                or (ev.doc == "inv" and not invoice_file)
+                or (ev.doc == "pl" and not packing_list_file)
+            ]
+            fresh_snippets = [
+                ev
+                for ev in (updated_packet.evidence_snippets or [])
+                if (ev.doc == "inv" and invoice_file) or (ev.doc == "pl" and packing_list_file)
+            ]
+            updated_packet.evidence_snippets = kept_snippets + fresh_snippets
             if not invoice_file and existing_audit.packet.commercial_invoice:
                 updated_packet.commercial_invoice = existing_audit.packet.commercial_invoice
             if not packing_list_file and existing_audit.packet.packing_list:
                 updated_packet.packing_list = existing_audit.packet.packing_list
+            if getattr(existing_audit.packet, "confirmed_line_matches", None):
+                updated_packet.confirmed_line_matches = list(existing_audit.packet.confirmed_line_matches)
+            verify_packet_evidence_against_pdfs(
+                updated_packet,
+                po_bytes=None,
+                inv_bytes=new_inv_bytes if invoice_file else None,
+                pl_bytes=new_pl_bytes if packing_list_file else None,
+            )
         except Exception as exc:
             logger.exception("Re-extraction with Gemini failed for session %s", session_key)
             raise HTTPException(

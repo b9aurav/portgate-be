@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app import config
-from app.schemas.api import AuditResponse, PatchResolutionRequest, ShipmentListItem
+from app.schemas.api import AuditResponse, ConfirmMatchRequest, PatchResolutionRequest, ShipmentListItem
+from app.schemas.domain import ConfirmedLineMatch
 
 logger = logging.getLogger("portgate.sessions")
 
@@ -159,8 +160,12 @@ def derive_audit_status(
     if low_confidence_fields and len(low_confidence_fields) > 0:
         return unresolved_count, "ACTION_REQUIRED"
 
+    has_exceptions = any(
+        getattr(d, "resolution_state", "") in ("ACCEPTED_EXCEPTION", "ESCALATED_TO_BROKER")
+        for d in non_advisory_items
+    )
     if unresolved_count == 0:
-        status_str = "CLEARED_WITH_EXCEPTIONS" if non_advisory_items else "VERIFIED_CLEAN"
+        status_str = "CLEARED_WITH_EXCEPTIONS" if has_exceptions else "VERIFIED_CLEAN"
     elif any(getattr(d, "resolution_state", "") == "REVISION_REQUESTED" for d in non_advisory_items):
         status_str = "AWAITING_SUPPLIER_REVISION"
     elif det_count == 0 and (com_count > 0 or adv_count > 0):
@@ -1196,6 +1201,141 @@ class SessionStore:
             self._save_to_disk()
 
         return _sanitize_public_session(session)
+
+    # -------------------------------------------------------------------------
+    # 4a-bis. Buyer Confirm Line Match (B2)
+    # -------------------------------------------------------------------------
+    def confirm_line_match(
+        self,
+        token: str,
+        owner_id: str,
+        req: ConfirmMatchRequest,
+    ) -> AuditResponse:
+        """
+        Records a buyer line-match confirmation on the shipment record, appends an
+        audit trail entry (actor 'Buyer'), re-runs deterministic rules, and persists
+        the updated session (preserving prior discrepancy resolutions).
+        """
+        session = self._get_raw_session_internal(token)
+        if not session:
+            raise KeyError(f"Session '{token}' not found")
+
+        actual_owner = self._owners.get(token)
+        if actual_owner and actual_owner != owner_id:
+            raise PermissionError("Unauthorized to modify this shipment session")
+
+        packet = session.packet.model_copy(deep=True)
+        po = packet.buyer_po
+        inv = packet.commercial_invoice
+        if po is None:
+            raise ValueError("Cannot confirm PO line match without a Buyer PO.")
+
+        inv_item = next((it for it in inv.line_items if it.line_no == req.invoice_line_no), None)
+        po_item = next((p for p in po.line_items if p.line_no == req.po_line_no), None)
+        if inv_item is None:
+            raise ValueError(f"Invoice line #{req.invoice_line_no} not found.")
+        if po_item is None:
+            raise ValueError(f"Buyer PO line #{req.po_line_no} not found.")
+
+        po_sku = getattr(po_item, "part_number", None) or po_item.sku or f"Line #{po_item.line_no}"
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        timestamp = now_dt.strftime("%H:%M:%S UTC")
+        reason_chip = (req.reason_chip or "").strip() or "Same item, supplier omits part number"
+
+        existing_confs = [
+            c for c in (getattr(packet, "confirmed_line_matches", None) or [])
+            if c.invoice_line_no != req.invoice_line_no
+        ]
+        existing_confs.append(
+            ConfirmedLineMatch(
+                invoice_line_no=req.invoice_line_no,
+                po_line_no=req.po_line_no,
+                po_sku=po_sku,
+                confirmed_by="Buyer",
+                confirmed_at=now_iso,
+                reason_chip=reason_chip,
+                note=req.note,
+            )
+        )
+        packet.confirmed_line_matches = existing_confs
+
+        # Re-run deterministic rules with updated line match confirmations
+        from app.services.linter import run_deterministic_lint
+        from app.services.serializer import build_audit_response
+
+        findings, passed_checks = run_deterministic_lint(packet)
+
+        # Preserve prior discrepancy resolution states across rule re-run
+        old_by_id = {d.id: d for d in (session.discrepancies or [])}
+        for f in findings:
+            prior = old_by_id.get(f.id)
+            if prior and prior.resolution_state != "UNRESOLVED":
+                f.resolution_state = prior.resolution_state
+                f.resolution_reason_chip = prior.resolution_reason_chip
+                f.resolution_note = prior.resolution_note
+                f.resolved_by = prior.resolved_by
+                f.resolved_at = prior.resolved_at
+        # Also carry over any historical CLEARED_BY_REVISION items from previous revisions
+        new_ids = {f.id for f in findings}
+        for old_d in (session.discrepancies or []):
+            if old_d.id not in new_ids and old_d.resolution_state in ("CLEARED_BY_REVISION", "CLEARED_IN_REVISION"):
+                findings.append(old_d.model_copy(deep=True))
+
+        trail = list(getattr(session, "decision_trail", None) or [])
+        log_entry = {
+            "id": f"DEC-MATCH-{req.invoice_line_no}-{int(now_dt.timestamp())}-{secrets.token_hex(2)}",
+            "discrepancy_id": f"LINE-MATCH-{req.invoice_line_no}",
+            "title": f"Confirmed Invoice Line #{req.invoice_line_no} -> PO Line {po_sku}",
+            "previous_state": "REVIEW_REQUIRED",
+            "new_state": "CONFIRMED",
+            "action": "CONFIRM_MATCH",
+            "reason_chip": reason_chip,
+            "note": req.note or f"Invoice line #{req.invoice_line_no} ({inv_item.description[:60]}) confirmed against PO line #{po_item.line_no} ({po_sku}).",
+            "actor_role": "BUYER_WORKBENCH",
+            "actor_name": "Buyer",
+            "timestamp": timestamp,
+            "invoice_line_no": req.invoice_line_no,
+            "po_line_no": req.po_line_no,
+            "po_sku": po_sku,
+        }
+        _append_decision_entry(trail, log_entry)
+
+        rebuilt = build_audit_response(
+            packet=packet,
+            findings=findings,
+            passed_checks=passed_checks,
+            session_token=token,
+            revision_number=session.revision_number,
+        )
+        rebuilt.decision_trail = _deduplicate_decision_trail(trail)
+        rebuilt.supplier_token_hash = session.supplier_token_hash
+        rebuilt.link_expires_at = session.link_expires_at
+        rebuilt.link_revoked = session.link_revoked
+        rebuilt.reopened_for_revision = session.reopened_for_revision
+        rebuilt.auto_resolved_in_latest_rev = list(getattr(session, "auto_resolved_in_latest_rev", None) or [])
+        rebuilt.updated_at = now_iso
+
+        unresolved, status_str = derive_audit_status(
+            rebuilt.discrepancies, getattr(rebuilt, "low_confidence_fields", None)
+        )
+        rebuilt.summary.unresolved_count = unresolved
+        rebuilt.summary.status = status_str
+
+        if self._supabase:
+            try:
+                self._supabase.table("shipments").update({
+                    "audit_payload": rebuilt.model_dump(mode="json"),
+                    "updated_at": now_iso,
+                }).eq("session_token", token).execute()
+            except Exception as exc:
+                logger.exception("Supabase confirm_line_match failed: %s", exc)
+
+        self._sessions[token] = rebuilt
+        if not self._supabase:
+            self._save_to_disk()
+
+        return _sanitize_public_session(rebuilt)
 
     # -------------------------------------------------------------------------
     # 4b. Magic Link Security: Rotate or Revoke Link
